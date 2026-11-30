@@ -506,3 +506,426 @@ test "Synthesizer stereo Left/Right sample-pair rendering isolation" {
   inspect(el > 0.1, content="true")
   inspect(er < 1.0e-6, content="true")
 }
+
+///|
+test "biquad lowpass filter attenuation and resonance" {
+  let sr = 44100
+  // Unit check: high Q produces larger peak near cutoff than low Q
+  let f_lowq = @synth.BiQuadFilter::new(sr)
+  let f_highq = @synth.BiQuadFilter::new(sr)
+  f_lowq.set_low_pass_filter(1000.0, 0.707)
+  f_highq.set_low_pass_filter(1000.0, 6.0)
+  let blk1 = FixedArray::make(256, 0.0)
+  let blk2 = FixedArray::make(256, 0.0)
+  for i in 0..<256 {
+    let s = @math.sin(2.0 * @math.PI * 1000.0 * i.to_double() / sr.to_double())
+    blk1[i] = s
+    blk2[i] = s
+  }
+  f_lowq.process(blk1, 256)
+  f_highq.process(blk2, 256)
+  let mut e_lowq = 0.0
+  let mut e_highq = 0.0
+  for i in 128..<256 {
+    e_lowq += blk1[i] * blk1[i]
+    e_highq += blk2[i] * blk2[i]
+  }
+  inspect(e_highq > e_lowq * 4.0, content="true")
+
+  // End-to-end synthesis check: high-frequency 4410 Hz tone heavily attenuated by 400 Hz cutoff
+  let sb = @sf2.Sf2Builder::new()
+  let cycle = 10 // 4410 Hz at 44100 Hz
+  let pcm : Array[Int32] = []
+  for i in 0..<cycle {
+    let s = @math.sin(2.0 * @math.PI * i.to_double() / cycle.to_double())
+    pcm.push((s * 24000.0).to_int())
+  }
+  let smp = sb.add_sample("HiTone", pcm, sr, 69, loop_start=0, loop_end=cycle)
+  let inst_open = sb.add_instrument("Open", [
+    {
+      generators: [
+        @sf2.gen_range(@sf2.GEN_KEY_RANGE, 0, 127),
+        @sf2.gen_val(@sf2.GEN_SAMPLE_MODES, 1),
+        @sf2.gen_val(@sf2.GEN_ATTACK_VOL_ENV, -12000),
+        @sf2.gen_val(@sf2.GEN_SAMPLE_ID, smp),
+      ],
+      modulators: [],
+    },
+  ])
+  let inst_filt = sb.add_instrument("Filtered", [
+    {
+      generators: [
+        @sf2.gen_range(@sf2.GEN_KEY_RANGE, 0, 127),
+        @sf2.gen_val(@sf2.GEN_SAMPLE_MODES, 1),
+        @sf2.gen_val(@sf2.GEN_ATTACK_VOL_ENV, -12000),
+        @sf2.gen_val(@sf2.GEN_INITIAL_FILTER_FC, 6700), // ~392 Hz
+        @sf2.gen_val(@sf2.GEN_INITIAL_FILTER_Q, 80),
+        @sf2.gen_val(@sf2.GEN_SAMPLE_ID, smp),
+      ],
+      modulators: [],
+    },
+  ])
+  sb.add_preset("Open", 0, 0, [
+    {
+      generators: [@sf2.gen_val(@sf2.GEN_INSTRUMENT, inst_open)],
+      modulators: [],
+    },
+  ])
+  sb.add_preset("Filtered", 0, 1, [
+    {
+      generators: [@sf2.gen_val(@sf2.GEN_INSTRUMENT, inst_filt)],
+      modulators: [],
+    },
+  ])
+  let sf = @sf2.parse_sf2(sb.build())
+  let settings : @synth.SynthSettings = {
+    sample_rate: sr,
+    block_size: 64,
+    maximum_polyphony: 8,
+    enable_reverb_and_chorus: false,
+    master_volume: 0.5,
+    interpolation: Linear,
+  }
+  let syn_open = @synth.Synthesizer::new(sf, settings~)
+  syn_open.note_on(0, 69, 127)
+  let l_open = FixedArray::make(512, 0.0)
+  let r_open = FixedArray::make(512, 0.0)
+  syn_open.render(l_open, r_open, 512)
+
+  let syn_filt = @synth.Synthesizer::new(sf, settings~)
+  syn_filt.process_midi_message(0, 0xC0, 1, 0)
+  syn_filt.note_on(0, 69, 127)
+  let l_filt = FixedArray::make(512, 0.0)
+  let r_filt = FixedArray::make(512, 0.0)
+  syn_filt.render(l_filt, r_filt, 512)
+
+  let mut e_open = 0.0
+  let mut e_filt = 0.0
+  for i in 128..<512 {
+    e_open += l_open[i] * l_open[i]
+    e_filt += l_filt[i] * l_filt[i]
+  }
+  inspect(e_open > e_filt * 20.0, content="true")
+}
+
+///|
+test "channel 9 percussion bank 128, multi-channel program change, and NoLoop" {
+  let sr = 44100
+  let sb = @sf2.Sf2Builder::new()
+  let make_sine = fn(period : Int32, cycles : Int32) -> Array[Int32] {
+    let out : Array[Int32] = []
+    for _c in 0..<cycles {
+      for i in 0..<period {
+        let s = @math.sin(2.0 * @math.PI * i.to_double() / period.to_double())
+        out.push((s * 22000.0).to_int())
+      }
+    }
+    out
+  }
+  // Looped 441 Hz vs looped 882 Hz vs short 400-sample NoLoop drum hit
+  let smp_low = sb.add_sample(
+    "Low",
+    make_sine(100, 1),
+    sr,
+    69,
+    loop_start=0,
+    loop_end=100,
+  )
+  let smp_hi = sb.add_sample(
+    "High",
+    make_sine(50, 1),
+    sr,
+    69,
+    loop_start=0,
+    loop_end=50,
+  )
+  let smp_drum = sb.add_sample(
+    "Drum",
+    make_sine(40, 8),
+    sr,
+    69,
+    loop_start=0,
+    loop_end=0,
+  )
+  let inst_low = sb.add_instrument("LowI", [
+    {
+      generators: [
+        @sf2.gen_range(@sf2.GEN_KEY_RANGE, 0, 127),
+        @sf2.gen_val(@sf2.GEN_SAMPLE_MODES, 1),
+        @sf2.gen_val(@sf2.GEN_ATTACK_VOL_ENV, -12000),
+        @sf2.gen_val(@sf2.GEN_SAMPLE_ID, smp_low),
+      ],
+      modulators: [],
+    },
+  ])
+  let inst_hi = sb.add_instrument("HiI", [
+    {
+      generators: [
+        @sf2.gen_range(@sf2.GEN_KEY_RANGE, 0, 127),
+        @sf2.gen_val(@sf2.GEN_SAMPLE_MODES, 1),
+        @sf2.gen_val(@sf2.GEN_ATTACK_VOL_ENV, -12000),
+        @sf2.gen_val(@sf2.GEN_SAMPLE_ID, smp_hi),
+      ],
+      modulators: [],
+    },
+  ])
+  let inst_drum = sb.add_instrument("DrumI", [
+    {
+      generators: [
+        @sf2.gen_range(@sf2.GEN_KEY_RANGE, 0, 127),
+        @sf2.gen_val(@sf2.GEN_SAMPLE_MODES, 0), // NoLoop
+        @sf2.gen_val(@sf2.GEN_ATTACK_VOL_ENV, -12000),
+        @sf2.gen_val(@sf2.GEN_SAMPLE_ID, smp_drum),
+      ],
+      modulators: [],
+    },
+  ])
+  sb.add_preset("Bass", 0, 0, [
+    {
+      generators: [@sf2.gen_val(@sf2.GEN_INSTRUMENT, inst_low)],
+      modulators: [],
+    },
+  ])
+  sb.add_preset("Lead", 0, 5, [
+    {
+      generators: [@sf2.gen_val(@sf2.GEN_INSTRUMENT, inst_hi)],
+      modulators: [],
+    },
+  ])
+  sb.add_preset("DrumKit", 128, 0, [
+    {
+      generators: [@sf2.gen_val(@sf2.GEN_INSTRUMENT, inst_drum)],
+      modulators: [],
+    },
+  ])
+  let sf = @sf2.parse_sf2(sb.build())
+  let settings : @synth.SynthSettings = {
+    sample_rate: sr,
+    block_size: 64,
+    maximum_polyphony: 16,
+    enable_reverb_and_chorus: false,
+    master_volume: 0.5,
+    interpolation: Linear,
+  }
+  let syn = @synth.Synthesizer::new(sf, settings~)
+  assert_eq(syn.channel_preset_name(0), Some("Bass"))
+  assert_eq(syn.channel_preset_name(9), Some("DrumKit"))
+  // Bank select 0 on percussion channel 9 must keep bank 128
+  syn.process_midi_message(9, 0xB0, 0, 0)
+  assert_eq(syn.channel_preset_name(9), Some("DrumKit"))
+  // Channel 1 switches to patch 5 ("Lead")
+  syn.process_midi_message(1, 0xC0, 5, 0)
+  assert_eq(syn.channel_preset_name(1), Some("Lead"))
+
+  // Play NoLoop drum on channel 9 (320 samples @ 44100 Hz); should self-terminate after <= 512 samples
+  syn.note_on(9, 69, 127)
+  inspect(syn.active_voice_count(), content="1")
+  let dl = FixedArray::make(512, 0.0)
+  let dr = FixedArray::make(512, 0.0)
+  syn.render(dl, dr, 512)
+  inspect(syn.active_voice_count(), content="0")
+
+  // Compare zero-crossing rate between Ch0 (patch 0, 441 Hz) and Ch1 (patch 5, 882 Hz)
+  syn.note_on(0, 69, 127)
+  let l0 = FixedArray::make(2048, 0.0)
+  let r0 = FixedArray::make(2048, 0.0)
+  syn.render(l0, r0, 2048)
+  syn.note_off_all(immediate=true)
+  syn.note_on(1, 69, 127)
+  let l1 = FixedArray::make(2048, 0.0)
+  let r1 = FixedArray::make(2048, 0.0)
+  syn.render(l1, r1, 2048)
+  let mut z0 = 0
+  let mut z1 = 0
+  for i in 1..<2048 {
+    if l0[i - 1] < 0.0 && l0[i] >= 0.0 {
+      z0 += 1
+    }
+    if l1[i - 1] < 0.0 && l1[i] >= 0.0 {
+      z1 += 1
+    }
+  }
+  inspect(z1 >= z0 * 2 - 2 && z1 <= z0 * 2 + 2, content="true")
+}
+
+///|
+test "lfo, modulation envelope, keynum override, and cc1/cc7 modulators" {
+  let sr = 44100
+  // 1) Lfo delay and triangle sweep
+  let lfo = @synth.Lfo::new(sr)
+  lfo.start(0.01, 10.0) // 10 ms delay, 10 Hz (period 4410 samples)
+  lfo.process(220) // ~5 ms (< 10 ms)
+  inspect(lfo.value() == 0.0, content="true")
+  lfo.process(1103 + 221) // ~25 ms past delay -> quarter period -> near +1.0
+  inspect(lfo.value() > 0.9, content="true")
+  lfo.process(2205) // half period later -> near -1.0
+  inspect(lfo.value() < -0.9, content="true")
+
+  // 2) ModulationEnvelope stages including linear Release slope
+  let menv = @synth.ModulationEnvelope::new(sr)
+  menv.start(0.0, 0.01, 0.01, 0.02, 0.5, 0.05)
+  inspect(menv.process(220), content="true")
+  assert_eq(menv.stage, Attack)
+  inspect(menv.process(300), content="true")
+  assert_eq(menv.stage, Hold)
+  inspect(menv.process(600), content="true")
+  assert_eq(menv.stage, Decay)
+  inspect(menv.process(1000), content="true")
+  assert_eq(menv.stage, Sustain)
+  menv.release()
+  inspect(menv.process(441), content="true") // mid-release
+  assert_eq(menv.stage, Release)
+  inspect(menv.value() > 0.0 && menv.value() < 0.5, content="true")
+  inspect(menv.process(3000), content="false")
+  assert_eq(menv.stage, Finished)
+
+  // 3) GEN_KEYNUM pitch override + CC#1 vibrato modulator + CC#7 channel volume
+  let sb = @sf2.Sf2Builder::new()
+  let cycle = 100 // 441 Hz @ root 69
+  let pcm : Array[Int32] = []
+  for i in 0..<cycle {
+    let s = @math.sin(2.0 * @math.PI * i.to_double() / cycle.to_double())
+    pcm.push((s * 24000.0).to_int())
+  }
+  let smp = sb.add_sample("Tone", pcm, sr, 69, loop_start=0, loop_end=cycle)
+  // Custom modulator: CC#1 (0x81, linear positive unipolar) -> modLfoToPitch (+600 cents), filterQ (+120 cb), reverbSend (+300), chorusSend (+300)
+  let mods : Array[@sf2.Modulator] = [
+    {
+      src_oper: 0x0081,
+      dest_oper: 5,
+      amount: 600,
+      amt_src_oper: 0,
+      trans_oper: 0,
+    },
+    {
+      src_oper: 0x0081,
+      dest_oper: 9,
+      amount: 120,
+      amt_src_oper: 0,
+      trans_oper: 0,
+    },
+    {
+      src_oper: 0x0081,
+      dest_oper: 16,
+      amount: 300,
+      amt_src_oper: 0,
+      trans_oper: 0,
+    },
+    {
+      src_oper: 0x0081,
+      dest_oper: 15,
+      amount: 300,
+      amt_src_oper: 0,
+      trans_oper: 0,
+    },
+  ]
+  let inst = sb.add_instrument("ModInst", [
+    {
+      generators: [
+        @sf2.gen_range(@sf2.GEN_KEY_RANGE, 0, 127),
+        @sf2.gen_val(@sf2.GEN_KEYNUM, 81), // forces +1 octave (882 Hz) regardless of played key
+        @sf2.gen_val(@sf2.GEN_SAMPLE_MODES, 1),
+        @sf2.gen_val(@sf2.GEN_ATTACK_VOL_ENV, -12000),
+        @sf2.gen_val(@sf2.GEN_RELEASE_VOL_ENV, -12000),
+        @sf2.gen_val(@sf2.GEN_INITIAL_FILTER_FC, 9000), // active filter (~1480 Hz)
+        @sf2.gen_val(@sf2.GEN_FREQ_MOD_LFO, 0), // 8.176 Hz
+        @sf2.gen_val(@sf2.GEN_DELAY_MOD_LFO, -12000),
+        @sf2.gen_val(@sf2.GEN_SAMPLE_ID, smp),
+      ],
+      modulators: mods,
+    },
+  ])
+  sb.add_preset("ModPreset", 0, 0, [
+    { generators: [@sf2.gen_val(@sf2.GEN_INSTRUMENT, inst)], modulators: [], },
+  ])
+  let sf = @sf2.parse_sf2(sb.build())
+  let settings : @synth.SynthSettings = {
+    sample_rate: sr,
+    block_size: 64,
+    maximum_polyphony: 8,
+    enable_reverb_and_chorus: true,
+    master_volume: 0.5,
+    interpolation: Linear,
+  }
+  let syn = @synth.Synthesizer::new(sf, settings~)
+  syn.process_midi_message(0, 0xB0, 1, 127) // max CC#1 modulation wheel
+  syn.note_on(0, 57, 127) // MIDI key 57, overridden to keynum 81 (882 Hz)
+  let l_loud = FixedArray::make(2048, 0.0)
+  let r_loud = FixedArray::make(2048, 0.0)
+  syn.render(l_loud, r_loud, 2048)
+  let mut z_oct = 0
+  let mut e_loud = 0.0
+  for i in 1..<2048 {
+    e_loud += l_loud[i] * l_loud[i]
+    if l_loud[i - 1] < 0.0 && l_loud[i] >= 0.0 {
+      z_oct += 1
+    }
+  }
+  // MIDI key 57 would be ~10 cycles; keynum 81 (882 Hz) + upward first half of 8.176 Hz LFO vibrato produces ~50 cycles
+  inspect(z_oct >= 46 && z_oct <= 54, content="true")
+  // Lower channel volume CC#7 = 50 (half of default 100 -> ~(50/100)^4 = 1/16 steady-state dry+wet energy)
+  syn.process_midi_message(0, 0xB0, 7, 50)
+  let warm_l = FixedArray::make(4096, 0.0)
+  let warm_r = FixedArray::make(4096, 0.0)
+  syn.render(warm_l, warm_r, 4096)
+  let l_quiet = FixedArray::make(2048, 0.0)
+  let r_quiet = FixedArray::make(2048, 0.0)
+  syn.render(l_quiet, r_quiet, 2048)
+  let mut e_quiet = 0.0
+  for i in 0..<2048 {
+    e_quiet += l_quiet[i] * l_quiet[i]
+  }
+  inspect(e_quiet > 0.0 && e_quiet < e_loud * 0.4, content="true")
+  // note_off with original MIDI key 57 still ends the note cleanly (while reverb wet tail persists)
+  syn.note_off(0, 57)
+  let tail_l = FixedArray::make(512, 0.0)
+  let tail_r = FixedArray::make(512, 0.0)
+  syn.render(tail_l, tail_r, 512)
+  inspect(syn.active_voice_count(), content="0")
+}
+
+///|
+test "24-bit sm24 sample playback in synthesizer" {
+  let sr = 44100
+  let sb = @sf2.Sf2Builder::new()
+  // All upper 16 bits are 0; signal lives purely in the low 8 bits (+/-127 out of 2^23)
+  let pcm24 = [0, 127, 127, 127, 0, -127, -127, -127]
+  let smp = sb.add_sample_24bit("Sm24", pcm24, sr, 69, loop_start=0, loop_end=8)
+  let inst = sb.add_instrument("HiRes", [
+    {
+      generators: [
+        @sf2.gen_range(@sf2.GEN_KEY_RANGE, 0, 127),
+        @sf2.gen_val(@sf2.GEN_SAMPLE_MODES, 1),
+        @sf2.gen_val(@sf2.GEN_ATTACK_VOL_ENV, -12000),
+        @sf2.gen_val(@sf2.GEN_SAMPLE_ID, smp),
+      ],
+      modulators: [],
+    },
+  ])
+  sb.add_preset("HiRes", 0, 0, [
+    { generators: [@sf2.gen_val(@sf2.GEN_INSTRUMENT, inst)], modulators: [], },
+  ])
+  let sf = @sf2.parse_sf2(sb.build())
+  let settings : @synth.SynthSettings = {
+    sample_rate: sr,
+    block_size: 64,
+    maximum_polyphony: 4,
+    enable_reverb_and_chorus: false,
+    master_volume: 1.0,
+    interpolation: Linear,
+  }
+  let syn = @synth.Synthesizer::new(sf, settings~)
+  syn.note_on(0, 69, 127)
+  let l = FixedArray::make(256, 0.0)
+  let r = FixedArray::make(256, 0.0)
+  syn.render(l, r, 256)
+  let mut max_abs = 0.0
+  for i in 0..<256 {
+    let a = l[i].abs()
+    if a > max_abs {
+      max_abs = a
+    }
+  }
+  // 127 / 8388608 * (100*128/16383)^2 ~= 9.2e-6 (would be 0.0 without sm24)
+  inspect(max_abs > 1.0e-6 && max_abs < 1.0e-4, content="true")
+}

@@ -72,9 +72,10 @@ pub fn ChannelState::reset_all_controllers(self : ChannelState) -> Unit {
 
 ///|
 pub fn ChannelState::set_bank(self : ChannelState, value : Int32) -> Unit {
-  self.bank_number = value
   if self.is_percussion {
-    self.bank_number = self.bank_number + 128
+    self.bank_number = if value >= 128 { value } else { value + 128 }
+  } else {
+    self.bank_number = value
   }
 }
 

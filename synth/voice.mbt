@@ -42,6 +42,7 @@ pub struct Voice {
   block : FixedArray[Double]
   mut channel : Int32
   mut key : Int32
+  mut pitch_key : Int32
   mut velocity : Int32
   mut exclusive_class : Int32
   mut state : VoiceState
@@ -50,6 +51,7 @@ pub struct Voice {
   mut region_reverb : Double
   mut region_chorus : Double
   mut initial_filter_fc_cents : Double
+  mut initial_filter_q_cb : Double
   mut filter_q_linear : Double
   mut mod_lfo_to_pitch : Double
   mut vib_lfo_to_pitch : Double
@@ -87,6 +89,7 @@ pub fn Voice::new(sample_rate : Int32, block_size : Int32) -> Voice {
     block: FixedArray::make(block_size, 0.0),
     channel: 0,
     key: 0,
+    pitch_key: 0,
     velocity: 0,
     exclusive_class: 0,
     state: Finished,
@@ -95,6 +98,7 @@ pub fn Voice::new(sample_rate : Int32, block_size : Int32) -> Voice {
     region_reverb: 0.0,
     region_chorus: 0.0,
     initial_filter_fc_cents: 13500.0,
+    initial_filter_q_cb: 0.0,
     filter_q_linear: 1.0,
     mod_lfo_to_pitch: 0.0,
     vib_lfo_to_pitch: 0.0,
@@ -143,6 +147,7 @@ pub fn Voice::start(
   }
   self.channel = channel
   self.key = key
+  self.pitch_key = eff_key
   self.velocity = eff_vel
   self.exclusive_class = region.exclusive_class
   self.state = Playing
@@ -160,7 +165,12 @@ pub fn Voice::start(
     1500.0,
     13500.0,
   )
-  let q_db = clamp(region.initial_filter_q.to_double(), 0.0, 960.0) / 10.0
+  self.initial_filter_q_cb = clamp(
+    region.initial_filter_q.to_double(),
+    0.0,
+    960.0,
+  )
+  let q_db = self.initial_filter_q_cb / 10.0
   self.filter_q_linear = @math.pow(10.0, (q_db - 3.01) / 20.0)
   self.mod_lfo_to_pitch = region.mod_lfo_to_pitch.to_double()
   self.vib_lfo_to_pitch = region.vib_lfo_to_pitch.to_double()
@@ -426,10 +436,15 @@ pub fn Voice::process(
   ignore(self.mod_env.process(count))
   self.mod_lfo.process(count)
   self.vib_lfo.process(count)
-  let mods = evaluate_modulators(self.modulators, ch, self.key, self.velocity)
+  let mods = evaluate_modulators(
+    self.modulators,
+    ch,
+    self.pitch_key,
+    self.velocity,
+  )
 
   // Pitch calculation in semitones -> ratio
-  let eff_key = self.key
+  let eff_key = self.pitch_key
   let pitch_cents = (eff_key - self.root_key).to_double() * self.scale_tuning +
     self.coarse_tune.to_double() * 100.0 +
     self.fine_tune.to_double() +
@@ -456,10 +471,18 @@ pub fn Voice::process(
     1500.0,
     13500.0,
   )
-  self.filter.set_low_pass_filter(
-    cents_to_hertz(fc_cents),
-    self.filter_q_linear,
-  )
+  let q_linear = if mods.initial_filter_q_cb == 0.0 {
+    self.filter_q_linear
+  } else {
+    let q_db = clamp(
+        self.initial_filter_q_cb + mods.initial_filter_q_cb,
+        0.0,
+        960.0,
+      ) /
+      10.0
+    @math.pow(10.0, (q_db - 3.01) / 20.0)
+  }
+  self.filter.set_low_pass_filter(cents_to_hertz(fc_cents), q_linear)
   self.filter.process(self.block, count)
 
   let mod_lfo_gain = centibels_to_gain(
@@ -468,12 +491,16 @@ pub fn Voice::process(
   let mod_atten_gain = centibels_to_linear(
     clamp(mods.initial_attenuation_cb, 0.0, 1440.0) * 0.4,
   )
+  let ch_vol = ch.volume_gain()
+  let ch_exp = ch.expression_gain()
   let master_gain = self.note_gain *
     mod_atten_gain *
     self.vol_env.value() *
     mod_lfo_gain *
-    ch.volume_gain() *
-    ch.expression_gain()
+    ch_vol *
+    ch_vol *
+    ch_exp *
+    ch_exp
 
   let total_pan = clamp(
     self.region_pan + mods.pan_tenths / 500.0 + ch.pan_position(),
@@ -491,12 +518,16 @@ pub fn Voice::process(
   }
   if enable_effects {
     let rev_send = clamp(
-      self.region_reverb + ch.reverb_send.to_double() / 127.0,
+      self.region_reverb +
+      mods.reverb_send_tenths / 1000.0 +
+      ch.reverb_send.to_double() / 127.0,
       0.0,
       1.0,
     )
     let cho_send = clamp(
-      self.region_chorus + ch.chorus_send.to_double() / 127.0,
+      self.region_chorus +
+      mods.chorus_send_tenths / 1000.0 +
+      ch.chorus_send.to_double() / 127.0,
       0.0,
       1.0,
     )

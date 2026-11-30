@@ -269,6 +269,7 @@ pub struct Voice {
   block : FixedArray[Double]
   mut channel : Int32
   mut key : Int32
+  mut pitch_key : Int32
   mut velocity : Int32
   mut exclusive_class : Int32
   mut state : VoiceState
@@ -277,6 +278,7 @@ pub struct Voice {
   mut region_reverb : Double
   mut region_chorus : Double
   mut initial_filter_fc_cents : Double
+  mut initial_filter_q_cb : Double
   mut filter_q_linear : Double
   mut mod_lfo_to_pitch : Double
   mut vib_lfo_to_pitch : Double

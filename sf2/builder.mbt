@@ -212,15 +212,20 @@ pub fn Sf2Builder::build(self : Sf2Builder) -> Bytes {
   ifil.write_uint16_le(2U.to_uint16())
   ifil.write_uint16_le(1U.to_uint16())
   write_chunk(info_buf, "ifil", ifil.to_bytes())
-  let isng = @buffer.Buffer()
-  write_fixed_ascii(isng, self.sound_engine, self.sound_engine.length() + 1)
-  write_chunk(info_buf, "isng", isng.to_bytes())
-  let inam = @buffer.Buffer()
-  write_fixed_ascii(inam, self.bank_name, self.bank_name.length() + 1)
-  write_chunk(info_buf, "INAM", inam.to_bytes())
-  let ieng = @buffer.Buffer()
-  write_fixed_ascii(ieng, self.author, self.author.length() + 1)
-  write_chunk(info_buf, "IENG", ieng.to_bytes())
+  fn write_info_ascii(
+    buf : @buffer.Buffer,
+    id : String,
+    text : String,
+  ) -> Unit {
+    let raw_len = text.length() + 1
+    let even_len = if raw_len % 2 == 1 { raw_len + 1 } else { raw_len }
+    let sub = @buffer.Buffer()
+    write_fixed_ascii(sub, text, even_len)
+    write_chunk(buf, id, sub.to_bytes())
+  }
+  write_info_ascii(info_buf, "isng", self.sound_engine)
+  write_info_ascii(info_buf, "INAM", self.bank_name)
+  write_info_ascii(info_buf, "IENG", self.author)
 
   // 2. LIST/sdta
   let smpl_buf = @buffer.Buffer(capacity=self.sample_data.length() * 2)
