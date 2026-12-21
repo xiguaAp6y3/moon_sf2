@@ -19,7 +19,7 @@ pub fn parse_midi(Bytes) -> @midi.MidiFile raise @midi.MidiError
 
 pub fn parse_sf2(Bytes) -> @sf2.SoundFont raise @sf2.Sf2Error
 
-pub fn render_midi_to_wav(Bytes, Bytes, sample_rate? : Int32, tail_seconds? : Double, enable_effects? : Bool) -> Bytes raise
+pub fn render_midi_to_wav(Bytes, Bytes, sample_rate? : Int32, tail_seconds? : Double, enable_effects? : Bool, sequence_index? : Int32) -> Bytes raise
 
 // Errors
 

@@ -353,3 +353,74 @@ test "differential verification vs sinshu/MeltySynth multi-track GM baseline" {
   }
   inspect(e_wet > e_l + e_r, content="true")
 }
+
+///|
+test "render_midi_to_wav selects independent Format 2 sequences" {
+  let sb = @sf2.Sf2Builder::new(bank_name="Fmt2FacadeBank")
+  let pcm : Array[Int32] = []
+  for i in 0..<100 {
+    let phase = 2.0 * @math.PI * i.to_double() / 100.0
+    pcm.push((@math.sin(phase) * 20000.0).to_int())
+  }
+  let smp = sb.add_sample("Tone", pcm, 44100, 69, loop_start=0, loop_end=100)
+  let inst = sb.add_instrument("ToneInst", [
+    {
+      generators: [
+        @sf2.gen_range(@sf2.GEN_KEY_RANGE, 0, 127),
+        @sf2.gen_range(@sf2.GEN_VEL_RANGE, 0, 127),
+        @sf2.gen_val(@sf2.GEN_SAMPLE_MODES, 1),
+        @sf2.gen_val(@sf2.GEN_SAMPLE_ID, smp),
+      ],
+      modulators: [],
+    },
+  ])
+  sb.add_preset("TonePreset", 0, 0, [
+    {
+      generators: [
+        @sf2.gen_range(@sf2.GEN_KEY_RANGE, 0, 127),
+        @sf2.gen_val(@sf2.GEN_INSTRUMENT, inst),
+      ],
+      modulators: [],
+    },
+  ])
+  let sf2_bytes = sb.build()
+
+  let seq0 = @midi.MidiBuilder::new(resolution=480)
+  seq0.add_tempo(0, 60) // 1.0 s
+  seq0.add_note(0, 480, 0, 60, 100)
+  let seq1 = @midi.MidiBuilder::new(resolution=480)
+  seq1.add_tempo(0, 180) // 0.333 s
+  seq1.add_note(0, 480, 0, 72, 100)
+  let midi_bytes = @midi.MidiBuilder::build_format2(
+    [seq0, seq1],
+    resolution=480,
+  )
+
+  let wav0 = @moon_sf2.render_midi_to_wav(
+    sf2_bytes,
+    midi_bytes,
+    sample_rate=22050,
+    tail_seconds=0.1,
+    enable_effects=false,
+    sequence_index=0,
+  )
+  let wav1 = @moon_sf2.render_midi_to_wav(
+    sf2_bytes,
+    midi_bytes,
+    sample_rate=22050,
+    tail_seconds=0.1,
+    enable_effects=false,
+    sequence_index=1,
+  )
+
+  let riff0 = @moon_sf2.inspect_riff(wav0)
+  let riff1 = @moon_sf2.inspect_riff(wav1)
+  match (riff0.find_child("data"), riff1.find_child("data")) {
+    (Some(d0), Some(d1)) => {
+      // Seq 0: 1.1 s * 22050 * 4 bytes = 97020 bytes; Seq 1: 0.4333 s * 22050 * 4 bytes ~= 38220 bytes
+      inspect(d0.data_size > 96000 && d0.data_size < 98000, content="true")
+      inspect(d1.data_size > 37500 && d1.data_size < 39000, content="true")
+    }
+    _ => fail("expected WAV data chunks")
+  }
+}

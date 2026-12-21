@@ -42,7 +42,8 @@ pub fn encode_wav_pcm16(
 }
 
 ///|
-/// Render a complete MIDI file with a SoundFont2 bank directly into 16-bit stereo WAV bytes.
+/// Render a MIDI sequence from a Standard MIDI File with a SoundFont2 bank into 16-bit stereo WAV bytes.
+/// For Format-2 files, `sequence_index` (default `0`) selects which independent sequence to render.
 /// Adds `tail_seconds` (default `0.5`) so release tails and reverb decay cleanly.
 pub fn render_midi_to_wav(
   sf2_bytes : Bytes,
@@ -50,12 +51,13 @@ pub fn render_midi_to_wav(
   sample_rate~ : Int32 = 44100,
   tail_seconds~ : Double = 0.5,
   enable_effects~ : Bool = true,
+  sequence_index~ : Int32 = 0,
 ) -> Bytes raise {
   let sf = @sf2.parse_sf2(sf2_bytes)
   let mf = @midi.parse_midi(midi_bytes)
   let syn = new_synthesizer(sf, sample_rate~, enable_effects~)
-  let seq = @midi.MidiSequencer::new(syn, mf)
-  let total_sec = mf.duration_seconds + tail_seconds
+  let seq = @midi.MidiSequencer::new(syn, mf, sequence_index~)
+  let total_sec = mf.sequence_duration(sequence_index) + tail_seconds
   let frames = (total_sec * sample_rate.to_double()).to_int().max(1)
   let left = FixedArray::make(frames, 0.0)
   let right = FixedArray::make(frames, 0.0)

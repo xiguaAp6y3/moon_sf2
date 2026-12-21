@@ -37,15 +37,21 @@ pub fn MidiBuilder::add_pitch_bend(Self, Int32, Int32, Int32) -> Unit
 pub fn MidiBuilder::add_program_change(Self, Int32, Int32, Int32) -> Unit
 pub fn MidiBuilder::add_tempo(Self, Int32, Int32) -> Unit
 pub fn MidiBuilder::build(Self) -> Bytes
+pub fn MidiBuilder::build_format1(Array[Self], resolution? : Int32) -> Bytes
+pub fn MidiBuilder::build_format2(Array[Self], resolution? : Int32) -> Bytes
 pub fn MidiBuilder::new(resolution? : Int32) -> Self
 
 pub struct MidiFile {
   format : Int32
   track_count : Int32
   resolution : Int32
+  tracks : Array[MidiTrack]
   events : Array[TimedMidiEvent]
   duration_seconds : Double
 }
+pub fn MidiFile::sequence_count(Self) -> Int32
+pub fn MidiFile::sequence_duration(Self, Int32) -> Double
+pub fn MidiFile::sequence_events(Self, Int32) -> Array[TimedMidiEvent]
 
 #derive(Eq, @debug.Debug)
 pub(all) enum MidiMessageKind {
@@ -62,17 +68,33 @@ pub fn MidiMessageKind::to_repr(Self) -> @debug.Repr
 pub struct MidiSequencer {
   synthesizer : @synth.Synthesizer
   midi : MidiFile
+  mut sequence_index : Int32
   mut loop_playback : Bool
   mut event_index : Int32
+  mut current_sample : Int64
+  mut next_event_sample : Int64
   mut current_time_sec : Double
   mut next_event_time_sec : Double
+  mut last_event_time_sec : Double
+  mut loop_origin_time_sec : Double
   mut us_per_quarter : Int32
   mut last_event_tick : Int32
 }
 pub fn MidiSequencer::is_finished(Self) -> Bool
-pub fn MidiSequencer::new(@synth.Synthesizer, MidiFile, loop_playback? : Bool) -> Self
+pub fn MidiSequencer::new(@synth.Synthesizer, MidiFile, loop_playback? : Bool, sequence_index? : Int32) -> Self
 pub fn MidiSequencer::render(Self, FixedArray[Double], FixedArray[Double], Int32) -> Unit
+pub fn MidiSequencer::select_sequence(Self, Int32) -> Unit
+pub fn MidiSequencer::sequence_count(Self) -> Int32
 pub fn MidiSequencer::set_loop(Self, Bool) -> Unit
+
+#derive(Eq, @debug.Debug)
+pub(all) struct MidiTrack {
+  events : Array[TimedMidiEvent]
+  duration_seconds : Double
+}
+pub fn MidiTrack::equal(Self, Self) -> Bool
+pub fn MidiTrack::not_equal(Self, Self) -> Bool
+pub fn MidiTrack::to_repr(Self) -> @debug.Repr
 
 #derive(Eq, @debug.Debug)
 pub(all) struct TimedMidiEvent {

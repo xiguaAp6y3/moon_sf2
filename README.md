@@ -33,7 +33,7 @@ import {
 | `xiguaAp6y3/moon_sf2/riff` | Bounds-checked `ByteReader` and recursive word-aligned `RIFF` / `LIST` container parser |
 | `xiguaAp6y3/moon_sf2/sf2` | SoundFont 2.01 & 2.04 parser (`INFO`, `sdta` `smpl`/`sm24`, 9-table `pdta` Hydra), zone inheritance, and `Sf2Builder` |
 | `xiguaAp6y3/moon_sf2/synth` | Polyphonic wavetable `Synthesizer`, DAHDSR envelopes, dual LFOs, Biquad low-pass filter, modulators, stereo Reverb/Chorus, WAV encoder |
-| `xiguaAp6y3/moon_sf2/midi` | Standard MIDI File (Format 0/1/2) parser, sample-accurate `MidiSequencer`, and `MidiBuilder` |
+| `xiguaAp6y3/moon_sf2/midi` | Standard MIDI File (Format 0/1/2) parser, per-sequence `MidiTrack` isolation, sample-accurate `MidiSequencer`, and `MidiBuilder` |
 | `xiguaAp6y3/moon_sf2/cmd/main` | Self-contained runnable demo generating an in-memory SF2 bank, C-major MIDI arpeggio, and stereo WAV |
 
 ## Features
@@ -49,8 +49,10 @@ import {
   - Continuous & until-release sample looping with linear and cubic Catmull-Rom interpolation, polyphony voice stealing, and exclusive class cutoff
   - Built-in Stereo Schroeder/Freeverb Reverb and modulated delay-line Chorus
 - **Standard MIDI File (SMF) Parser & Sample-Accurate Sequencer** (`xiguaAp6y3/moon_sf2/midi`)
-  - Format 0/1/2 track parsing with VLQ delta-times, Running Status, Tempo meta events, and `MidiBuilder`
-  - Built-in 16-bit PCM RIFF/WAV encoder
+  - Format 0 (single track), Format 1 (parallel synchronous tracks stably merged on a shared tempo map), and Format 2 (independent time-isolated sequences stored in `tracks` without cross-merging, queried via `sequence_count`, `sequence_events`, and `sequence_duration`)
+  - VLQ delta-times, Running Status, Tempo meta events, SysEx/Meta handling, and `MidiBuilder` (`build`, `build_format1`, `build_format2`)
+  - Strictly sample-accurate `MidiSequencer` with cumulative tempo-anchored tick-to-sample scheduling, sub-block event splitting (zero chunk-size dependence and zero clock drift), loop wrapping, and per-sequence selection (`sequence_index` / `select_sequence`)
+  - Built-in 16-bit PCM RIFF/WAV encoder (`render_midi_to_wav(..., sequence_index=...)`)
 
 ## Usage & Runnable Example
 
@@ -96,7 +98,59 @@ test "build minimal sf2 and synthesize" {
 }
 ```
 
-### 2. Real-Time Note Triggering & Streaming Render
+### 2. Format-2 Multi-Sequence MIDI Parsing & Isolated Rendering
+
+```mbt check
+///|
+test "format 2 independent sequences" {
+  let sb = @sf2.Sf2Builder::new(bank_name="Fmt2Demo")
+  let pcm = [0, 16000, 28000, 16000, 0, -16000, -28000, -16000]
+  let smp = sb.add_sample("Wave", pcm, 44100, 69, loop_start=0, loop_end=8)
+  let inst = sb.add_instrument("Inst", [
+    {
+      generators: [
+        @sf2.gen_range(@sf2.GEN_KEY_RANGE, 0, 127),
+        @sf2.gen_range(@sf2.GEN_VEL_RANGE, 0, 127),
+        @sf2.gen_val(@sf2.GEN_SAMPLE_MODES, 1),
+        @sf2.gen_val(@sf2.GEN_SAMPLE_ID, smp),
+      ],
+      modulators: [],
+    },
+  ])
+  sb.add_preset("Preset", 0, 0, [
+    {
+      generators: [
+        @sf2.gen_range(@sf2.GEN_KEY_RANGE, 0, 127),
+        @sf2.gen_val(@sf2.GEN_INSTRUMENT, inst),
+      ],
+      modulators: [],
+    },
+  ])
+
+  let seq0 = @midi.MidiBuilder::new(resolution=480)
+  seq0.add_tempo(0, 60)
+  seq0.add_note(0, 240, 0, 60, 100)
+
+  let seq1 = @midi.MidiBuilder::new(resolution=480)
+  seq1.add_tempo(0, 180)
+  seq1.add_note(0, 240, 0, 72, 100)
+
+  let midi_bytes = @midi.MidiBuilder::build_format2([seq0, seq1], resolution=480)
+  let mf = @moon_sf2.parse_midi(midi_bytes)
+  inspect(mf.sequence_count(), content="2")
+  inspect((mf.sequence_duration(0) - 0.5).abs() < 1.0e-5, content="true")
+  let wav1 = @moon_sf2.render_midi_to_wav(
+    sb.build(),
+    midi_bytes,
+    sample_rate=22050,
+    tail_seconds=0.05,
+    sequence_index=1,
+  )
+  inspect(wav1.length() > 44, content="true")
+}
+```
+
+### 3. Real-Time Note Triggering & Streaming Render
 
 ```moonbit no-check
 let sf = @moon_sf2.parse_sf2(sf2_bytes)
