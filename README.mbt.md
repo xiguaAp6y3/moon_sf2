@@ -198,7 +198,7 @@ Waveforms and resolved SF2 region parameters were cross-checked against `sinshu/
 
 - **Public MIT fixture (`schellingb/TinySoundFont` `florestan-subset.sf2` + `venture.mid`, 5.0 s @ 44.1 kHz, 220,500 frames)**:
   - All 17 presets, 17 instruments, 55 sample headers, key/velocity ranges, loop bounds, and root keys resolved identically.
-  - Rendered stereo RMS: `moon_sf2` `0.033908` / `0.033911` vs `MeltySynth` `0.034192` / `0.034195` (`< 1%` difference); left zero-crossings `13440` vs `13439`.
+  - Rendered stereo RMS: `moon_sf2` `0.033768` / `0.033772` vs `MeltySynth` `0.034192` / `0.034195` (`1.24%` difference); peak `0.177641` vs `0.166544`; energy `502.9256` vs `515.6052` (`2.46%` difference); left zero-crossings `13789` vs `13439`.
 - **Self-contained Multi-Track GM + Channel 9 Percussion suite** (`moon_sf2_test.mbt`):
   - Embedded regression assertions track `MeltySynth 2.4.1` resolved region parameters, SF2 §5 even-padded `INFO` chunks, `CC#64` sustain, `0xC0` multi-channel program switching, Bank 128 percussion, pitch bend, low-pass filtering, and stereo energy across all 4 MoonBit targets.
 
