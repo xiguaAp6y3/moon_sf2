@@ -26,10 +26,11 @@ fn CombFilter::new(
 }
 
 ///|
-fn CombFilter::process(
+fn CombFilter::process_at(
   self : CombFilter,
   input : FixedArray[Double],
   output : FixedArray[Double],
+  out_offset : Int32,
   count : Int32,
 ) -> Unit {
   let len = self.buffer.length()
@@ -42,7 +43,7 @@ fn CombFilter::process(
     if self.buffer_index >= len {
       self.buffer_index = 0
     }
-    output[t] = output[t] + out
+    output[out_offset + t] = output[out_offset + t] + out
   }
 }
 
@@ -68,16 +69,17 @@ fn AllPassFilter::new(size : Int32) -> AllPassFilter {
 }
 
 ///|
-fn AllPassFilter::process(
+fn AllPassFilter::process_at(
   self : AllPassFilter,
   block : FixedArray[Double],
+  offset : Int32,
   count : Int32,
 ) -> Unit {
   let len = self.buffer.length()
   for t in 0..<count {
     let bufout = self.buffer[self.buffer_index]
-    let input = block[t]
-    block[t] = bufout - input
+    let input = block[offset + t]
+    block[offset + t] = bufout - input
     self.buffer[self.buffer_index] = input + bufout * self.feedback
     self.buffer_index += 1
     if self.buffer_index >= len {
@@ -146,12 +148,13 @@ pub fn Reverb::new(sample_rate : Int32, block_size : Int32) -> Reverb {
   let width = 1.0
   let wet1 = wet * (width * 0.5 + 0.5)
   let wet2 = wet * ((1.0 - width) * 0.5)
+  let buf_size = if block_size < 1 { 1 } else { block_size }
   {
     combs_l,
     combs_r,
     allpasses_l,
     allpasses_r,
-    input_buf: FixedArray::make(block_size, 0.0),
+    input_buf: FixedArray::make(buf_size, 0.0),
     wet1,
     wet2,
   }
@@ -174,6 +177,42 @@ pub fn Reverb::mute(self : Reverb) -> Unit {
 }
 
 ///|
+fn Reverb::process_chunk(
+  self : Reverb,
+  in_l : FixedArray[Double],
+  in_r : FixedArray[Double],
+  out_l : FixedArray[Double],
+  out_r : FixedArray[Double],
+  offset : Int32,
+  count : Int32,
+) -> Unit {
+  let fixed_gain = 0.015
+  for t in 0..<count {
+    self.input_buf[t] = (in_l[offset + t] + in_r[offset + t]) * fixed_gain
+    out_l[offset + t] = 0.0
+    out_r[offset + t] = 0.0
+  }
+  for c in self.combs_l {
+    c.process_at(self.input_buf, out_l, offset, count)
+  }
+  for c in self.combs_r {
+    c.process_at(self.input_buf, out_r, offset, count)
+  }
+  for a in self.allpasses_l {
+    a.process_at(out_l, offset, count)
+  }
+  for a in self.allpasses_r {
+    a.process_at(out_r, offset, count)
+  }
+  for t in 0..<count {
+    let l = out_l[offset + t]
+    let r = out_r[offset + t]
+    out_l[offset + t] = l * self.wet1 + r * self.wet2
+    out_r[offset + t] = r * self.wet1 + l * self.wet2
+  }
+}
+
+///|
 pub fn Reverb::process(
   self : Reverb,
   in_l : FixedArray[Double],
@@ -182,29 +221,16 @@ pub fn Reverb::process(
   out_r : FixedArray[Double],
   count : Int32,
 ) -> Unit {
-  let fixed_gain = 0.015
-  for t in 0..<count {
-    self.input_buf[t] = (in_l[t] + in_r[t]) * fixed_gain
-    out_l[t] = 0.0
-    out_r[t] = 0.0
+  if count <= 0 {
+    return
   }
-  for c in self.combs_l {
-    c.process(self.input_buf, out_l, count)
-  }
-  for c in self.combs_r {
-    c.process(self.input_buf, out_r, count)
-  }
-  for a in self.allpasses_l {
-    a.process(out_l, count)
-  }
-  for a in self.allpasses_r {
-    a.process(out_r, count)
-  }
-  for t in 0..<count {
-    let l = out_l[t]
-    let r = out_r[t]
-    out_l[t] = l * self.wet1 + r * self.wet2
-    out_r[t] = r * self.wet1 + l * self.wet2
+  let cap = self.input_buf.length()
+  let mut offset = 0
+  while offset < count {
+    let remain = count - offset
+    let chunk = if remain < cap { remain } else { cap }
+    self.process_chunk(in_l, in_r, out_l, out_r, offset, chunk)
+    offset += chunk
   }
 }
 

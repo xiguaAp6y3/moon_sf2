@@ -39,7 +39,6 @@ pub struct Voice {
   mod_lfo : Lfo
   vib_lfo : Lfo
   filter : BiQuadFilter
-  block : FixedArray[Double]
   mut channel : Int32
   mut key : Int32
   mut pitch_key : Int32
@@ -80,13 +79,16 @@ pub struct Voice {
 pub fn Voice::new(sample_rate : Int32, block_size : Int32) -> Voice {
   {
     sample_rate,
-    block_size,
+    block_size: if block_size < 1 {
+      1
+    } else {
+      block_size
+    },
     vol_env: VolumeEnvelope::new(sample_rate),
     mod_env: ModulationEnvelope::new(sample_rate),
     mod_lfo: Lfo::new(sample_rate),
     vib_lfo: Lfo::new(sample_rate),
     filter: BiQuadFilter::new(sample_rate),
-    block: FixedArray::make(block_size, 0.0),
     channel: 0,
     key: 0,
     pitch_key: 0,
@@ -313,87 +315,50 @@ fn catmull_rom(
 }
 
 ///|
-fn Voice::fill_samples(
+fn Voice::read_sample(
   self : Voice,
   samples : FixedArray[Double],
+  is_looping : Bool,
+  loop_len_int : Int32,
+  loop_len : Double,
   pitch_ratio : Double,
-  count : Int32,
   interpolation : InterpolationMode,
-) -> Bool {
-  let is_looping = match self.loop_mode {
-    LoopContinuous => self.loop_end > self.loop_start
-    LoopUntilRelease =>
-      self.state != Released && self.loop_end > self.loop_start
-    NoLoop => false
-  }
-  let loop_len_int = self.loop_end - self.loop_start
-  let loop_len = loop_len_int.to_double()
-  let mut t = 0
-  while t < count {
-    if is_looping {
-      while self.sample_pos >= self.loop_end.to_double() {
-        self.sample_pos = self.sample_pos - loop_len
-      }
-      let idx1 = self.sample_pos.to_int()
-      let frac = self.sample_pos - idx1.to_double()
-      match interpolation {
-        Linear => {
-          let idx2 = if idx1 + 1 >= self.loop_end {
-            self.loop_start
-          } else {
-            idx1 + 1
-          }
-          let s1 = samples[idx1]
-          let s2 = samples[idx2]
-          self.block[t] = s1 + frac * (s2 - s1)
+) -> Double? {
+  if is_looping {
+    while self.sample_pos >= self.loop_end.to_double() {
+      self.sample_pos = self.sample_pos - loop_len
+    }
+    let idx1 = self.sample_pos.to_int()
+    let frac = self.sample_pos - idx1.to_double()
+    let out = match interpolation {
+      Linear => {
+        let idx2 = if idx1 + 1 >= self.loop_end {
+          self.loop_start
+        } else {
+          idx1 + 1
         }
-        Cubic =>
-          if idx1 < self.loop_start {
-            let idx0 = if idx1 > self.sample_start { idx1 - 1 } else { idx1 }
-            let idx2 = idx1 + 1
-            let idx3 = if idx1 + 2 < self.loop_end { idx1 + 2 } else { idx2 }
-            self.block[t] = catmull_rom(
-              samples[idx0],
-              samples[idx1],
-              samples[idx2],
-              samples[idx3],
-              frac,
-            )
-          } else {
-            let rel = idx1 - self.loop_start
-            let idx0 = self.loop_start + (rel - 1 + loop_len_int) % loop_len_int
-            let idx2 = self.loop_start + (rel + 1) % loop_len_int
-            let idx3 = self.loop_start + (rel + 2) % loop_len_int
-            self.block[t] = catmull_rom(
-              samples[idx0],
-              samples[idx1],
-              samples[idx2],
-              samples[idx3],
-              frac,
-            )
-          }
+        let s1 = samples[idx1]
+        let s2 = samples[idx2]
+        s1 + frac * (s2 - s1)
       }
-      self.sample_pos = self.sample_pos + pitch_ratio
-    } else {
-      if self.sample_pos >= (self.sample_end - 1).to_double() {
-        for z in t..<count {
-          self.block[z] = 0.0
-        }
-        return false
-      }
-      let idx1 = self.sample_pos.to_int()
-      let frac = self.sample_pos - idx1.to_double()
-      match interpolation {
-        Linear => {
-          let s1 = samples[idx1]
-          let s2 = samples[idx1 + 1]
-          self.block[t] = s1 + frac * (s2 - s1)
-        }
-        Cubic => {
+      Cubic =>
+        if idx1 < self.loop_start {
           let idx0 = if idx1 > self.sample_start { idx1 - 1 } else { idx1 }
           let idx2 = idx1 + 1
-          let idx3 = if idx1 + 2 < self.sample_end { idx1 + 2 } else { idx2 }
-          self.block[t] = catmull_rom(
+          let idx3 = if idx1 + 2 < self.loop_end { idx1 + 2 } else { idx2 }
+          catmull_rom(
+            samples[idx0],
+            samples[idx1],
+            samples[idx2],
+            samples[idx3],
+            frac,
+          )
+        } else {
+          let rel = idx1 - self.loop_start
+          let idx0 = self.loop_start + (rel - 1 + loop_len_int) % loop_len_int
+          let idx2 = self.loop_start + (rel + 1) % loop_len_int
+          let idx3 = self.loop_start + (rel + 2) % loop_len_int
+          catmull_rom(
             samples[idx0],
             samples[idx1],
             samples[idx2],
@@ -401,16 +366,41 @@ fn Voice::fill_samples(
             frac,
           )
         }
-      }
-      self.sample_pos = self.sample_pos + pitch_ratio
     }
-    t += 1
+    self.sample_pos = self.sample_pos + pitch_ratio
+    Some(out)
+  } else {
+    if self.sample_pos >= (self.sample_end - 1).to_double() {
+      return None
+    }
+    let idx1 = self.sample_pos.to_int()
+    let frac = self.sample_pos - idx1.to_double()
+    let out = match interpolation {
+      Linear => {
+        let s1 = samples[idx1]
+        let s2 = samples[idx1 + 1]
+        s1 + frac * (s2 - s1)
+      }
+      Cubic => {
+        let idx0 = if idx1 > self.sample_start { idx1 - 1 } else { idx1 }
+        let idx2 = idx1 + 1
+        let idx3 = if idx1 + 2 < self.sample_end { idx1 + 2 } else { idx2 }
+        catmull_rom(
+          samples[idx0],
+          samples[idx1],
+          samples[idx2],
+          samples[idx3],
+          frac,
+        )
+      }
+    }
+    self.sample_pos = self.sample_pos + pitch_ratio
+    Some(out)
   }
-  true
 }
 
 ///|
-/// Render up to `count` (`<= block_size`) samples into dry & effect buses.
+/// Render `count` samples into dry & effect buses with sample-accurate DSP advancement.
 /// Returns `true` if voice stays alive, `false` if finished.
 pub fn Voice::process(
   self : Voice,
@@ -429,13 +419,9 @@ pub fn Voice::process(
   if self.state == Finished {
     return false
   }
-  if !self.vol_env.process(count) {
-    self.state = Finished
-    return false
+  if count <= 0 {
+    return true
   }
-  ignore(self.mod_env.process(count))
-  self.mod_lfo.process(count)
-  self.vib_lfo.process(count)
   let mods = evaluate_modulators(
     self.modulators,
     ch,
@@ -443,34 +429,28 @@ pub fn Voice::process(
     self.velocity,
   )
 
-  // Pitch calculation in semitones -> ratio
   let eff_key = self.pitch_key
-  let pitch_cents = (eff_key - self.root_key).to_double() * self.scale_tuning +
+  let base_pitch_cents = (eff_key - self.root_key).to_double() *
+    self.scale_tuning +
     self.coarse_tune.to_double() * 100.0 +
     self.fine_tune.to_double() +
     self.pitch_correction.to_double() +
     ch.pitch_bend_semitones() * 100.0 +
-    ch.tune_cents() +
-    self.mod_env.value() * self.mod_env_to_pitch +
-    self.mod_lfo.value() * (self.mod_lfo_to_pitch + mods.mod_lfo_to_pitch_cents) +
-    self.vib_lfo.value() * (self.vib_lfo_to_pitch + mods.vib_lfo_to_pitch_cents)
-  let pitch_ratio = cents_to_multiplying_factor(pitch_cents) *
-    (self.sample_rate_src.to_double() / self.sample_rate.to_double())
+    ch.tune_cents()
+  let sr_ratio = self.sample_rate_src.to_double() / self.sample_rate.to_double()
+  let mod_lfo_pitch_amt = self.mod_lfo_to_pitch + mods.mod_lfo_to_pitch_cents
+  let vib_lfo_pitch_amt = self.vib_lfo_to_pitch + mods.vib_lfo_to_pitch_cents
+  let pitch_modulated = self.mod_env_to_pitch != 0.0 ||
+    mod_lfo_pitch_amt != 0.0 ||
+    vib_lfo_pitch_amt != 0.0
+  let const_pitch_ratio = cents_to_multiplying_factor(base_pitch_cents) *
+    sr_ratio
 
-  let has_more_audio = self.fill_samples(
-    samples, pitch_ratio, count, interpolation,
-  )
-
-  // Dynamic resonant low-pass filter update
-  let fc_cents = clamp(
-    self.initial_filter_fc_cents +
-    mods.initial_filter_fc_cents +
-    self.mod_env.value() * self.mod_env_to_filter_fc +
-    self.mod_lfo.value() *
-    (self.mod_lfo_to_filter_fc + mods.mod_lfo_to_filter_fc_cents),
-    1500.0,
-    13500.0,
-  )
+  let base_fc_cents = self.initial_filter_fc_cents +
+    mods.initial_filter_fc_cents
+  let mod_lfo_fc_amt = self.mod_lfo_to_filter_fc +
+    mods.mod_lfo_to_filter_fc_cents
+  let fc_modulated = self.mod_env_to_filter_fc != 0.0 || mod_lfo_fc_amt != 0.0
   let q_linear = if mods.initial_filter_q_cb == 0.0 {
     self.filter_q_linear
   } else {
@@ -482,21 +462,18 @@ pub fn Voice::process(
       10.0
     @math.pow(10.0, (q_db - 3.01) / 20.0)
   }
-  self.filter.set_low_pass_filter(cents_to_hertz(fc_cents), q_linear)
-  self.filter.process(self.block, count)
+  if !fc_modulated {
+    let fc = clamp(base_fc_cents, 1500.0, 13500.0)
+    self.filter.set_low_pass_filter(cents_to_hertz(fc), q_linear)
+  }
 
-  let mod_lfo_gain = centibels_to_gain(
-    self.mod_lfo.value() * self.mod_lfo_to_volume,
-  )
   let mod_atten_gain = centibels_to_linear(
     clamp(mods.initial_attenuation_cb, 0.0, 1440.0) * 0.4,
   )
   let ch_vol = ch.volume_gain()
   let ch_exp = ch.expression_gain()
-  let master_gain = self.note_gain *
+  let base_gain = self.note_gain *
     mod_atten_gain *
-    self.vol_env.value() *
-    mod_lfo_gain *
     ch_vol *
     ch_vol *
     ch_exp *
@@ -508,53 +485,107 @@ pub fn Voice::process(
     1.0,
   )
   let (pan_l, pan_r) = stereo_pan_gains(total_pan)
-  let gain_l = master_gain * pan_l
-  let gain_r = master_gain * pan_r
 
-  for t in 0..<count {
-    let s = self.block[t]
-    dry_l[t] = dry_l[t] + s * gain_l
-    dry_r[t] = dry_r[t] + s * gain_r
-  }
-  if enable_effects {
-    let rev_send = clamp(
+  let rev_send = if enable_effects {
+    clamp(
       self.region_reverb +
       mods.reverb_send_tenths / 1000.0 +
       ch.reverb_send.to_double() / 127.0,
       0.0,
       1.0,
     )
-    let cho_send = clamp(
+  } else {
+    0.0
+  }
+  let cho_send = if enable_effects {
+    clamp(
       self.region_chorus +
       mods.chorus_send_tenths / 1000.0 +
       ch.chorus_send.to_double() / 127.0,
       0.0,
       1.0,
     )
-    if rev_send > 0.001 {
-      let rl = gain_l * rev_send
-      let rr = gain_r * rev_send
-      for t in 0..<count {
-        let s = self.block[t]
-        rev_l[t] = rev_l[t] + s * rl
-        rev_r[t] = rev_r[t] + s * rr
-      }
-    }
-    if cho_send > 0.001 {
-      let cl = gain_l * cho_send
-      let cr = gain_r * cho_send
-      for t in 0..<count {
-        let s = self.block[t]
-        cho_l[t] = cho_l[t] + s * cl
-        cho_r[t] = cho_r[t] + s * cr
-      }
-    }
-  }
-  self.voice_length += count
-  if !has_more_audio {
-    self.state = Finished
-    false
   } else {
-    true
+    0.0
   }
+  let has_rev = enable_effects && rev_send > 0.001
+  let has_cho = enable_effects && cho_send > 0.001
+
+  let is_looping = match self.loop_mode {
+    LoopContinuous => self.loop_end > self.loop_start
+    LoopUntilRelease =>
+      self.state != Released && self.loop_end > self.loop_start
+    NoLoop => false
+  }
+  let loop_len_int = self.loop_end - self.loop_start
+  let loop_len = loop_len_int.to_double()
+  let mut prev_fc_cents = -1.0
+
+  for t in 0..<count {
+    if !self.vol_env.process(1) {
+      self.state = Finished
+      return false
+    }
+    ignore(self.mod_env.process(1))
+    self.mod_lfo.process(1)
+    self.vib_lfo.process(1)
+
+    let pitch_ratio = if pitch_modulated {
+      let pitch_cents = base_pitch_cents +
+        self.mod_env.value() * self.mod_env_to_pitch +
+        self.mod_lfo.value() * mod_lfo_pitch_amt +
+        self.vib_lfo.value() * vib_lfo_pitch_amt
+      cents_to_multiplying_factor(pitch_cents) * sr_ratio
+    } else {
+      const_pitch_ratio
+    }
+
+    let raw = match
+      self.read_sample(
+        samples, is_looping, loop_len_int, loop_len, pitch_ratio, interpolation,
+      ) {
+      Some(s) => s
+      None => {
+        self.state = Finished
+        return false
+      }
+    }
+
+    if fc_modulated {
+      let fc_cents = clamp(
+        base_fc_cents +
+        self.mod_env.value() * self.mod_env_to_filter_fc +
+        self.mod_lfo.value() * mod_lfo_fc_amt,
+        1500.0,
+        13500.0,
+      )
+      if fc_cents != prev_fc_cents {
+        self.filter.set_low_pass_filter(cents_to_hertz(fc_cents), q_linear)
+        prev_fc_cents = fc_cents
+      }
+    }
+    let filtered = self.filter.process_sample(raw)
+
+    let mod_lfo_gain = if self.mod_lfo_to_volume != 0.0 {
+      centibels_to_gain(self.mod_lfo.value() * self.mod_lfo_to_volume)
+    } else {
+      1.0
+    }
+    let master_gain = base_gain * self.vol_env.value() * mod_lfo_gain
+    let gain_l = master_gain * pan_l
+    let gain_r = master_gain * pan_r
+
+    dry_l[t] = dry_l[t] + filtered * gain_l
+    dry_r[t] = dry_r[t] + filtered * gain_r
+    if has_rev {
+      rev_l[t] = rev_l[t] + filtered * (gain_l * rev_send)
+      rev_r[t] = rev_r[t] + filtered * (gain_r * rev_send)
+    }
+    if has_cho {
+      cho_l[t] = cho_l[t] + filtered * (gain_l * cho_send)
+      cho_r[t] = cho_r[t] + filtered * (gain_r * cho_send)
+    }
+    self.voice_length += 1
+  }
+  true
 }

@@ -25,7 +25,7 @@ pub fn Lfo::new(sample_rate : Int32) -> Lfo {
 pub fn Lfo::start(self : Lfo, delay : Double, frequency : Double) -> Unit {
   if frequency > 1.0e-3 {
     self.active = true
-    self.delay = delay
+    self.delay = if delay < 0.001 { 0.0 } else { delay }
     self.period = 1.0 / frequency
     self.processed_samples = 0
     self.value = 0.0

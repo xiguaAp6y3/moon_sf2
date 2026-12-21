@@ -51,7 +51,6 @@ pub struct Synthesizer {
   cho_out_r : FixedArray[Double]
   reverb : Reverb
   chorus : Chorus
-  mut block_read_index : Int32
 }
 
 ///|
@@ -59,15 +58,15 @@ pub fn Synthesizer::new(
   sound_font : @sf2.SoundFont,
   settings~ : SynthSettings = SynthSettings::default(),
 ) -> Synthesizer {
+  let bs = if settings.block_size < 1 { 1 } else { settings.block_size }
   let channels : Array[ChannelState] = []
   for i in 0..<16 {
     channels.push(ChannelState::new(i == 9))
   }
   let voices : Array[Voice] = []
   for _ in 0..<settings.maximum_polyphony {
-    voices.push(Voice::new(settings.sample_rate, settings.block_size))
+    voices.push(Voice::new(settings.sample_rate, bs))
   }
-  let bs = settings.block_size
   {
     sound_font,
     settings,
@@ -86,7 +85,6 @@ pub fn Synthesizer::new(
     cho_out_r: FixedArray::make(bs, 0.0),
     reverb: Reverb::new(settings.sample_rate, bs),
     chorus: Chorus::new(settings.sample_rate),
-    block_read_index: bs,
   }
 }
 
@@ -242,7 +240,6 @@ pub fn Synthesizer::reset(self : Synthesizer) -> Unit {
   self.note_off_all(immediate=true)
   self.reverb.mute()
   self.chorus.mute()
-  self.block_read_index = self.settings.block_size
 }
 
 ///|
@@ -311,15 +308,18 @@ pub fn Synthesizer::process_midi_message(
 }
 
 ///|
-fn Synthesizer::render_block(self : Synthesizer) -> Unit {
-  let bs = self.settings.block_size
-  for t in 0..<bs {
+fn Synthesizer::render_chunk(self : Synthesizer, count : Int32) -> Unit {
+  for t in 0..<count {
     self.block_left[t] = 0.0
     self.block_right[t] = 0.0
-    self.rev_in_l[t] = 0.0
-    self.rev_in_r[t] = 0.0
-    self.cho_in_l[t] = 0.0
-    self.cho_in_r[t] = 0.0
+  }
+  if self.settings.enable_reverb_and_chorus {
+    for t in 0..<count {
+      self.rev_in_l[t] = 0.0
+      self.rev_in_r[t] = 0.0
+      self.cho_in_l[t] = 0.0
+      self.cho_in_r[t] = 0.0
+    }
   }
   for v in self.voices {
     if v.state != Finished {
@@ -334,7 +334,7 @@ fn Synthesizer::render_block(self : Synthesizer) -> Unit {
           self.rev_in_r,
           self.cho_in_l,
           self.cho_in_r,
-          bs,
+          count,
           self.settings.enable_reverb_and_chorus,
           interpolation=self.settings.interpolation,
         ),
@@ -347,16 +347,16 @@ fn Synthesizer::render_block(self : Synthesizer) -> Unit {
       self.cho_in_r,
       self.cho_out_l,
       self.cho_out_r,
-      bs,
+      count,
     )
     self.reverb.process(
       self.rev_in_l,
       self.rev_in_r,
       self.rev_out_l,
       self.rev_out_r,
-      bs,
+      count,
     )
-    for t in 0..<bs {
+    for t in 0..<count {
       self.block_left[t] = self.block_left[t] +
         self.cho_out_l[t] +
         self.rev_out_l[t]
@@ -366,11 +366,10 @@ fn Synthesizer::render_block(self : Synthesizer) -> Unit {
     }
   }
   let mv = self.settings.master_volume
-  for t in 0..<bs {
+  for t in 0..<count {
     self.block_left[t] = clamp(self.block_left[t] * mv, -1.0, 1.0)
     self.block_right[t] = clamp(self.block_right[t] * mv, -1.0, 1.0)
   }
-  self.block_read_index = 0
 }
 
 ///|
@@ -381,20 +380,19 @@ pub fn Synthesizer::render(
   right : FixedArray[Double],
   frame_count : Int32,
 ) -> Unit {
-  let bs = self.settings.block_size
+  if frame_count <= 0 {
+    return
+  }
+  let bs = self.block_left.length()
   let mut wrote = 0
   while wrote < frame_count {
-    if self.block_read_index >= bs {
-      self.render_block()
-    }
-    let avail = bs - self.block_read_index
     let remain = frame_count - wrote
-    let chunk = if avail < remain { avail } else { remain }
+    let chunk = if remain < bs { remain } else { bs }
+    self.render_chunk(chunk)
     for i in 0..<chunk {
-      left[wrote + i] = self.block_left[self.block_read_index + i]
-      right[wrote + i] = self.block_right[self.block_read_index + i]
+      left[wrote + i] = self.block_left[i]
+      right[wrote + i] = self.block_right[i]
     }
-    self.block_read_index += chunk
     wrote += chunk
   }
 }

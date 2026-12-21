@@ -243,7 +243,6 @@ pub struct Synthesizer {
   cho_out_r : FixedArray[Double]
   reverb : Reverb
   chorus : Chorus
-  mut block_read_index : Int32
 }
 pub fn Synthesizer::active_voice_count(Self) -> Int32
 pub fn Synthesizer::channel_preset_name(Self, Int32) -> String?
@@ -266,7 +265,6 @@ pub struct Voice {
   mod_lfo : Lfo
   vib_lfo : Lfo
   filter : BiQuadFilter
-  block : FixedArray[Double]
   mut channel : Int32
   mut key : Int32
   mut pitch_key : Int32

@@ -929,3 +929,340 @@ test "24-bit sm24 sample playback in synthesizer" {
   // 127 / 8388608 * (100*128/16383)^2 ~= 9.2e-6 (would be 0.0 without sm24)
   inspect(max_abs > 1.0e-6 && max_abs < 1.0e-4, content="true")
 }
+
+///|
+fn build_cosine_sf2(
+  delay_vol_env~ : Int32 = -12000,
+) -> @sf2.SoundFont raise @sf2.Sf2Error {
+  let builder = @sf2.Sf2Builder::new(bank_name="Cosine Onset Bank")
+  let sr = 44100
+  let cycle_len = 100
+  let pcm : Array[Int32] = []
+  for i in 0..<cycle_len {
+    let angle = 2.0 * @math.PI * i.to_double() / cycle_len.to_double()
+    pcm.push((@math.cos(angle) * 28000.0).to_int())
+  }
+  let smp = builder.add_sample(
+    "Cos441",
+    pcm,
+    sr,
+    69,
+    loop_start=0,
+    loop_end=cycle_len,
+  )
+  let inst_idx = builder.add_instrument("CosLead", [
+    {
+      generators: [
+        @sf2.gen_range(@sf2.GEN_KEY_RANGE, 0, 127),
+        @sf2.gen_range(@sf2.GEN_VEL_RANGE, 0, 127),
+        @sf2.gen_val(@sf2.GEN_SAMPLE_MODES, 1),
+        @sf2.gen_val(@sf2.GEN_DELAY_VOL_ENV, delay_vol_env),
+        @sf2.gen_val(@sf2.GEN_ATTACK_VOL_ENV, -12000),
+        @sf2.gen_val(@sf2.GEN_RELEASE_VOL_ENV, -2400),
+        @sf2.gen_val(@sf2.GEN_INITIAL_FILTER_FC, 9600),
+        @sf2.gen_val(@sf2.GEN_INITIAL_FILTER_Q, 40),
+        @sf2.gen_val(@sf2.GEN_MOD_ENV_TO_FILTER_FC, 1200),
+        @sf2.gen_val(@sf2.GEN_MOD_LFO_TO_PITCH, 50),
+        @sf2.gen_val(@sf2.GEN_DELAY_MOD_LFO, -12000),
+        @sf2.gen_val(@sf2.GEN_FREQ_MOD_LFO, 0),
+        @sf2.gen_val(@sf2.GEN_REVERB_EFFECTS_SEND, 250),
+        @sf2.gen_val(@sf2.GEN_CHORUS_EFFECTS_SEND, 200),
+        @sf2.gen_val(@sf2.GEN_SAMPLE_ID, smp),
+      ],
+      modulators: [],
+    },
+  ])
+  builder.add_preset("Cos Preset", 0, 0, [
+    {
+      generators: [
+        @sf2.gen_range(@sf2.GEN_KEY_RANGE, 0, 127),
+        @sf2.gen_val(@sf2.GEN_INSTRUMENT, inst_idx),
+      ],
+      modulators: [],
+    },
+  ])
+  @sf2.parse_sf2(builder.build())
+}
+
+///|
+fn find_first_nonzero(
+  left : FixedArray[Double],
+  right : FixedArray[Double],
+  n : Int32,
+) -> Int32 {
+  for i in 0..<n {
+    if left[i].abs() > 1.0e-12 || right[i].abs() > 1.0e-12 {
+      return i
+    }
+  }
+  -1
+}
+
+///|
+test "zero lookahead lag: render(17) -> note_on -> render(20) starts at sample 0" {
+  let sf = build_cosine_sf2()
+  for enable_fx in [false, true] {
+    let settings : @synth.SynthSettings = {
+      sample_rate: 44100,
+      block_size: 64,
+      maximum_polyphony: 8,
+      enable_reverb_and_chorus: enable_fx,
+      master_volume: 0.5,
+      interpolation: Cubic,
+    }
+    let syn = @synth.Synthesizer::new(sf, settings~)
+
+    // Render 17 frames (< block_size = 64) of silence
+    let pre_l = FixedArray::make(17, 0.0)
+    let pre_r = FixedArray::make(17, 0.0)
+    syn.render(pre_l, pre_r, 17)
+    inspect(find_first_nonzero(pre_l, pre_r, 17), content="-1")
+
+    // Trigger note_on between sub-block slices, then render 20 frames
+    syn.note_on(0, 69, 127)
+    let post_l = FixedArray::make(20, 0.0)
+    let post_r = FixedArray::make(20, 0.0)
+    syn.render(post_l, post_r, 20)
+    // Must produce non-zero audio immediately at sample 0 (NOT delayed to sample 64)
+    inspect(find_first_nonzero(post_l, post_r, 20), content="0")
+
+    // Trigger immediate AllSoundOff (CC#120) after another 17 frames -> immediate silence at sample 0
+    syn.render(pre_l, pre_r, 17)
+    syn.process_midi_message(0, 0xB0, 120, 0)
+    if !enable_fx {
+      let off_l = FixedArray::make(20, 0.0)
+      let off_r = FixedArray::make(20, 0.0)
+      syn.render(off_l, off_r, 20)
+      inspect(find_first_nonzero(off_l, off_r, 20), content="-1")
+    }
+  }
+}
+
+///|
+test "chunk-size and block-size invariant onset timing and waveform energy" {
+  // Test both immediate onset (-12000) and delayed onset (-7973 = 10ms = 441 samples @ 44100 Hz)
+  for delay_tc in [-12000, -7973] {
+    let sf = build_cosine_sf2(delay_vol_env=delay_tc)
+    let total = 1024
+    let render_with = fn(
+      block_size : Int32,
+      chunk_size : Int32,
+    ) -> (FixedArray[Double], FixedArray[Double]) {
+      let settings : @synth.SynthSettings = {
+        sample_rate: 44100,
+        block_size,
+        maximum_polyphony: 8,
+        enable_reverb_and_chorus: true,
+        master_volume: 0.5,
+        interpolation: Cubic,
+      }
+      let syn = @synth.Synthesizer::new(sf, settings~)
+      syn.note_on(0, 69, 110)
+      let out_l = FixedArray::make(total, 0.0)
+      let out_r = FixedArray::make(total, 0.0)
+      let tmp_l = FixedArray::make(chunk_size, 0.0)
+      let tmp_r = FixedArray::make(chunk_size, 0.0)
+      let mut wrote = 0
+      while wrote < total {
+        let remain = total - wrote
+        let step = if remain < chunk_size { remain } else { chunk_size }
+        syn.render(tmp_l, tmp_r, step)
+        for i in 0..<step {
+          out_l[wrote + i] = tmp_l[i]
+          out_r[wrote + i] = tmp_r[i]
+        }
+        wrote += step
+      }
+      (out_l, out_r)
+    }
+
+    let (ref_l, ref_r) = render_with(64, total)
+    let ref_onset = find_first_nonzero(ref_l, ref_r, total)
+    if delay_tc == -12000 {
+      inspect(ref_onset, content="0")
+    } else {
+      inspect(ref_onset, content="440")
+    }
+    let mut ref_energy = 0.0
+    for i in 0..<total {
+      ref_energy += ref_l[i] * ref_l[i] + ref_r[i] * ref_r[i]
+    }
+    inspect(ref_energy > 0.1, content="true")
+
+    for bs in [16, 64, 256] {
+      for cs in [1, 17, 64, 250, total] {
+        let (l, r) = render_with(bs, cs)
+        let onset = find_first_nonzero(l, r, total)
+        assert_eq(onset, ref_onset)
+        let mut energy = 0.0
+        let mut max_diff = 0.0
+        for i in 0..<total {
+          energy += l[i] * l[i] + r[i] * r[i]
+          let dl = (l[i] - ref_l[i]).abs()
+          let dr = (r[i] - ref_r[i]).abs()
+          if dl > max_diff {
+            max_diff = dl
+          }
+          if dr > max_diff {
+            max_diff = dr
+          }
+        }
+        assert_true((energy - ref_energy).abs() < 1.0e-12)
+        assert_true(max_diff < 1.0e-12)
+      }
+    }
+  }
+}
+
+///|
+test "DSP components handle arbitrary count 1..250 without corruption" {
+  let sr = 44100
+  let total = 250
+
+  // Reverb with small internal block_size=16 called with count=1, 17, 64, 250
+  let run_reverb = fn(step : Int32) -> FixedArray[Double] {
+    let rev = @synth.Reverb::new(sr, 16)
+    let out = FixedArray::make(total, 0.0)
+    let in_l = FixedArray::make(step, 0.0)
+    let in_r = FixedArray::make(step, 0.0)
+    let out_l = FixedArray::make(step, 0.0)
+    let out_r = FixedArray::make(step, 0.0)
+    let mut pos = 0
+    while pos < total {
+      let n = if total - pos < step { total - pos } else { step }
+      for i in 0..<n {
+        let s = @math.sin(2.0 * @math.PI * (pos + i).to_double() / 50.0)
+        in_l[i] = s
+        in_r[i] = s * 0.5
+      }
+      rev.process(in_l, in_r, out_l, out_r, n)
+      for i in 0..<n {
+        out[pos + i] = out_l[i]
+      }
+      pos += n
+    }
+    out
+  }
+  let rev_ref = run_reverb(250)
+  for step in [1, 17, 64] {
+    let rev_s = run_reverb(step)
+    for i in 0..<total {
+      assert_true((rev_s[i] - rev_ref[i]).abs() < 1.0e-12)
+    }
+  }
+
+  // Chorus with count=1, 17, 64, 250
+  let run_chorus = fn(step : Int32) -> FixedArray[Double] {
+    let cho = @synth.Chorus::new(sr)
+    let out = FixedArray::make(total, 0.0)
+    let in_l = FixedArray::make(step, 0.0)
+    let in_r = FixedArray::make(step, 0.0)
+    let out_l = FixedArray::make(step, 0.0)
+    let out_r = FixedArray::make(step, 0.0)
+    let mut pos = 0
+    while pos < total {
+      let n = if total - pos < step { total - pos } else { step }
+      for i in 0..<n {
+        let s = @math.cos(2.0 * @math.PI * (pos + i).to_double() / 40.0)
+        in_l[i] = s
+        in_r[i] = s
+      }
+      cho.process(in_l, in_r, out_l, out_r, n)
+      for i in 0..<n {
+        out[pos + i] = out_l[i]
+      }
+      pos += n
+    }
+    out
+  }
+  let cho_ref = run_chorus(250)
+  for step in [1, 17, 64] {
+    let cho_s = run_chorus(step)
+    for i in 0..<total {
+      assert_true((cho_s[i] - cho_ref[i]).abs() < 1.0e-12)
+    }
+  }
+
+  // BiQuadFilter with count=1, 17, 64, 250
+  let run_biquad = fn(step : Int32) -> FixedArray[Double] {
+    let flt = @synth.BiQuadFilter::new(sr)
+    flt.set_low_pass_filter(1200.0, 2.0)
+    let out = FixedArray::make(total, 0.0)
+    let blk = FixedArray::make(step, 0.0)
+    let mut pos = 0
+    while pos < total {
+      let n = if total - pos < step { total - pos } else { step }
+      for i in 0..<n {
+        blk[i] = @math.sin(2.0 * @math.PI * (pos + i).to_double() / 20.0)
+      }
+      flt.process(blk, n)
+      for i in 0..<n {
+        out[pos + i] = blk[i]
+      }
+      pos += n
+    }
+    out
+  }
+  let flt_ref = run_biquad(250)
+  for step in [1, 17, 64] {
+    let flt_s = run_biquad(step)
+    for i in 0..<total {
+      assert_true((flt_s[i] - flt_ref[i]).abs() < 1.0e-12)
+    }
+  }
+
+  // Voice::process with block_size=16 called directly with count=1, 17, 64, 250
+  let sf = build_cosine_sf2()
+  let ch = @synth.ChannelState::new(false)
+  let region = sf.resolve_preset_regions(sf.presets[0])[0]
+  let run_voice = fn(step : Int32) -> FixedArray[Double] {
+    let v = @synth.Voice::new(sr, 16)
+    v.start(sf.samples, sf.sample_headers, region, 0, 69, 100)
+    let out = FixedArray::make(total, 0.0)
+    let dl = FixedArray::make(step, 0.0)
+    let dr = FixedArray::make(step, 0.0)
+    let rl = FixedArray::make(step, 0.0)
+    let rr = FixedArray::make(step, 0.0)
+    let cl = FixedArray::make(step, 0.0)
+    let cr = FixedArray::make(step, 0.0)
+    let mut pos = 0
+    while pos < total {
+      let n = if total - pos < step { total - pos } else { step }
+      for i in 0..<n {
+        dl[i] = 0.0
+        dr[i] = 0.0
+        rl[i] = 0.0
+        rr[i] = 0.0
+        cl[i] = 0.0
+        cr[i] = 0.0
+      }
+      ignore(
+        v.process(
+          sf.samples,
+          ch,
+          dl,
+          dr,
+          rl,
+          rr,
+          cl,
+          cr,
+          n,
+          true,
+          interpolation=Cubic,
+        ),
+      )
+      for i in 0..<n {
+        out[pos + i] = dl[i]
+      }
+      pos += n
+    }
+    out
+  }
+  let v_ref = run_voice(250)
+  for step in [1, 17, 64] {
+    let v_s = run_voice(step)
+    for i in 0..<total {
+      assert_true((v_s[i] - v_ref[i]).abs() < 1.0e-12)
+    }
+  }
+}

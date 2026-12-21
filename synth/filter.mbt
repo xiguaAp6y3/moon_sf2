@@ -68,6 +68,24 @@ pub fn BiQuadFilter::set_low_pass_filter(
 }
 
 ///|
+/// Process a single sample through the filter.
+fn BiQuadFilter::process_sample(self : BiQuadFilter, input : Double) -> Double {
+  if !self.active {
+    return input
+  }
+  let output = self.a0 * input +
+    self.a1 * self.x1 +
+    self.a2 * self.x2 -
+    self.a3 * self.y1 -
+    self.a4 * self.y2
+  self.x2 = self.x1
+  self.x1 = input
+  self.y2 = self.y1
+  self.y1 = output
+  output
+}
+
+///|
 /// Process a sample block in place.
 pub fn BiQuadFilter::process(
   self : BiQuadFilter,
@@ -78,16 +96,6 @@ pub fn BiQuadFilter::process(
     return
   }
   for t in 0..<count {
-    let input = block[t]
-    let output = self.a0 * input +
-      self.a1 * self.x1 +
-      self.a2 * self.x2 -
-      self.a3 * self.y1 -
-      self.a4 * self.y2
-    self.x2 = self.x1
-    self.x1 = input
-    self.y2 = self.y1
-    self.y1 = output
-    block[t] = output
+    block[t] = self.process_sample(block[t])
   }
 }

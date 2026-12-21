@@ -67,13 +67,14 @@ pub fn VolumeEnvelope::start(
   release : Double,
 ) -> Unit {
   let min_time = 0.001
+  let eff_delay = if delay < min_time { 0.0 } else { delay }
   let eff_attack = if attack < min_time { min_time } else { attack }
   let eff_decay = if decay < min_time { min_time } else { decay }
   let eff_release = if release < min_time { min_time } else { release }
   self.attack_slope = 1.0 / eff_attack
   self.decay_slope = 1.0 / eff_decay
   self.release_slope = 1.0 / eff_release
-  self.attack_start_time = delay
+  self.attack_start_time = eff_delay
   self.hold_start_time = self.attack_start_time + eff_attack
   self.decay_start_time = self.hold_start_time + hold
   // SF2 sustainVolEnv is attenuation in dB (0..=144 dB -> linear 1..=0)
@@ -266,15 +267,18 @@ pub fn ModulationEnvelope::start(
   sustain : Double,
   release : Double,
 ) -> Unit {
-  self.attack_slope = 1.0 / (if attack < 0.001 { 0.001 } else { attack })
-  self.decay_slope = 1.0 / (if decay < 0.001 { 0.001 } else { decay })
-  self.release_slope = 1.0 / (if release < 0.001 { 0.001 } else { release })
-  self.attack_start_time = delay
-  self.hold_start_time = self.attack_start_time +
-    (if attack < 0.001 { 0.001 } else { attack })
+  let min_time = 0.001
+  let eff_delay = if delay < min_time { 0.0 } else { delay }
+  let eff_attack = if attack < min_time { min_time } else { attack }
+  let eff_decay = if decay < min_time { min_time } else { decay }
+  let eff_release = if release < min_time { min_time } else { release }
+  self.attack_slope = 1.0 / eff_attack
+  self.decay_slope = 1.0 / eff_decay
+  self.release_slope = 1.0 / eff_release
+  self.attack_start_time = eff_delay
+  self.hold_start_time = self.attack_start_time + eff_attack
   self.decay_start_time = self.hold_start_time + hold
-  self.decay_end_time = self.decay_start_time +
-    (if decay < 0.001 { 0.001 } else { decay })
+  self.decay_end_time = self.decay_start_time + eff_decay
   self.sustain_level = clamp(sustain, 0.0, 1.0)
   self.release_end_time = 0.0
   self.release_level = 0.0
