@@ -135,7 +135,10 @@ test "format 2 independent sequences" {
   seq1.add_tempo(0, 180)
   seq1.add_note(0, 240, 0, 72, 100)
 
-  let midi_bytes = @midi.MidiBuilder::build_format2([seq0, seq1], resolution=480)
+  let midi_bytes = @midi.MidiBuilder::build_format2(
+    [seq0, seq1],
+    resolution=480,
+  )
   let mf = @moon_sf2.parse_midi(midi_bytes)
   inspect(mf.sequence_count(), content="2")
   inspect((mf.sequence_duration(0) - 0.5).abs() < 1.0e-5, content="true")

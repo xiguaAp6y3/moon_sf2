@@ -618,3 +618,85 @@ test "MidiSequencer zero cumulative clock drift across fractional loops and chun
     inspect(max_err == 0.0, content="true")
   }
 }
+
+///|
+test "MidiSequencer + Synthesizer block_size [16, 64, 256] and chunk-size [1, 17, 64, 250] invariance (dry & wet)" {
+  let mb = @midi.MidiBuilder::new(resolution=24000)
+  mb.add_tempo(0, 120)
+  mb.add_control_change(0, 0, 91, 80) // reverb send
+  mb.add_control_change(0, 0, 93, 64) // chorus send
+  mb.add_note(17, 66, 0, 69, 100) // NoteOn at sample 17, NoteOff at sample 83
+  mb.add_note(199, 101, 0, 72, 100) // NoteOn at sample 199, NoteOff at sample 300
+  let mf = @midi.parse_midi(mb.build())
+  let sf = @sf2.parse_sf2(make_test_sf2_bytes())
+  let total = 400
+
+  let render_combo = fn(
+    enable_effects : Bool,
+    block_size : Int32,
+    chunk_size : Int32,
+  ) -> (FixedArray[Double], FixedArray[Double]) {
+    let settings : @synth.SynthSettings = {
+      ..@synth.SynthSettings::default(sample_rate=48000),
+      block_size,
+      enable_reverb_and_chorus: enable_effects,
+    }
+    let syn = @synth.Synthesizer::new(sf, settings~)
+    let seq = @midi.MidiSequencer::new(syn, mf)
+    let out_l = FixedArray::make(total, 0.0)
+    let out_r = FixedArray::make(total, 0.0)
+    let tmp_l = FixedArray::make(chunk_size, 0.0)
+    let tmp_r = FixedArray::make(chunk_size, 0.0)
+    let mut pos = 0
+    while pos < total {
+      let rem = total - pos
+      let n = if rem < chunk_size { rem } else { chunk_size }
+      seq.render(tmp_l, tmp_r, n)
+      for i in 0..<n {
+        out_l[pos + i] = tmp_l[i]
+        out_r[pos + i] = tmp_r[i]
+      }
+      pos += n
+    }
+    (out_l, out_r)
+  }
+
+  for enable_effects in [false, true] {
+    let (ref_l, ref_r) = render_combo(enable_effects, 64, total)
+    let mut ref_onset = -1
+    for i in 0..<total {
+      if ref_l[i] != 0.0 || ref_r[i] != 0.0 {
+        ref_onset = i
+        break
+      }
+    }
+    inspect(ref_onset, content="17")
+    for block_size in [16, 64, 256] {
+      for chunk_size in [1, 17, 64, 250, total] {
+        let (out_l, out_r) = render_combo(
+          enable_effects, block_size, chunk_size,
+        )
+        let mut onset = -1
+        for i in 0..<total {
+          if out_l[i] != 0.0 || out_r[i] != 0.0 {
+            onset = i
+            break
+          }
+        }
+        inspect(onset, content="17")
+        let mut max_err = 0.0
+        for i in 0..<total {
+          let dl = (out_l[i] - ref_l[i]).abs()
+          let dr = (out_r[i] - ref_r[i]).abs()
+          if dl > max_err {
+            max_err = dl
+          }
+          if dr > max_err {
+            max_err = dr
+          }
+        }
+        inspect(max_err < 1.0e-12, content="true")
+      }
+    }
+  }
+}
