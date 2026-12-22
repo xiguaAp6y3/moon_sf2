@@ -58,33 +58,49 @@ pub fn Synthesizer::new(
   sound_font : @sf2.SoundFont,
   settings~ : SynthSettings = SynthSettings::default(),
 ) -> Synthesizer {
-  let bs = if settings.block_size < 1 { 1 } else { settings.block_size }
+  let normalized_sample_rate = clamp_int(settings.sample_rate, 8000, 192000)
+  let normalized_block_size = if settings.block_size < 1 {
+    1
+  } else {
+    settings.block_size
+  }
+  let normalized_polyphony = if settings.maximum_polyphony < 1 {
+    1
+  } else {
+    settings.maximum_polyphony
+  }
+  let normalized_settings : SynthSettings = {
+    ..settings,
+    sample_rate: normalized_sample_rate,
+    block_size: normalized_block_size,
+    maximum_polyphony: normalized_polyphony,
+  }
   let channels : Array[ChannelState] = []
   for i in 0..<16 {
     channels.push(ChannelState::new(i == 9))
   }
   let voices : Array[Voice] = []
-  for _ in 0..<settings.maximum_polyphony {
-    voices.push(Voice::new(settings.sample_rate, bs))
+  for _ in 0..<normalized_polyphony {
+    voices.push(Voice::new(normalized_sample_rate, normalized_block_size))
   }
   {
     sound_font,
-    settings,
+    settings: normalized_settings,
     channels,
     voices,
     preset_cache: Map([]),
-    block_left: FixedArray::make(bs, 0.0),
-    block_right: FixedArray::make(bs, 0.0),
-    rev_in_l: FixedArray::make(bs, 0.0),
-    rev_in_r: FixedArray::make(bs, 0.0),
-    rev_out_l: FixedArray::make(bs, 0.0),
-    rev_out_r: FixedArray::make(bs, 0.0),
-    cho_in_l: FixedArray::make(bs, 0.0),
-    cho_in_r: FixedArray::make(bs, 0.0),
-    cho_out_l: FixedArray::make(bs, 0.0),
-    cho_out_r: FixedArray::make(bs, 0.0),
-    reverb: Reverb::new(settings.sample_rate, bs),
-    chorus: Chorus::new(settings.sample_rate),
+    block_left: FixedArray::make(normalized_block_size, 0.0),
+    block_right: FixedArray::make(normalized_block_size, 0.0),
+    rev_in_l: FixedArray::make(normalized_block_size, 0.0),
+    rev_in_r: FixedArray::make(normalized_block_size, 0.0),
+    rev_out_l: FixedArray::make(normalized_block_size, 0.0),
+    rev_out_r: FixedArray::make(normalized_block_size, 0.0),
+    cho_in_l: FixedArray::make(normalized_block_size, 0.0),
+    cho_in_r: FixedArray::make(normalized_block_size, 0.0),
+    cho_out_l: FixedArray::make(normalized_block_size, 0.0),
+    cho_out_r: FixedArray::make(normalized_block_size, 0.0),
+    reverb: Reverb::new(normalized_sample_rate, normalized_block_size),
+    chorus: Chorus::new(normalized_sample_rate),
   }
 }
 
@@ -291,7 +307,17 @@ pub fn Synthesizer::process_midi_message(
               v.kill()
             }
           }
-        121 => ch.reset_all_controllers()
+        121 => {
+          let had_hold = ch.hold_pedal
+          ch.reset_all_controllers()
+          if had_hold {
+            for v in self.voices {
+              if v.channel == channel {
+                v.release_hold()
+              }
+            }
+          }
+        }
         123 =>
           for v in self.voices {
             if v.channel == channel {

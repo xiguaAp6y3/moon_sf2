@@ -10,6 +10,12 @@ pub(all) suberror Sf2Error {
     expected_multiple~ : Int32,
     actual~ : Int32,
   )
+  InvalidSampleRange(
+    index~ : Int32,
+    start~ : Int32,
+    end~ : Int32,
+    sample_count~ : Int32,
+  )
   MissingSentinel(table~ : String)
   OutOfRangeIndex(table~ : String, index~ : Int32, limit~ : Int32)
 }
@@ -27,6 +33,10 @@ pub impl Show for Sf2Error with fn output(self, logger) {
     InvalidChunkLength(name~, expected_multiple~, actual~) =>
       logger.write_string(
         "Invalid chunk length for '\{name}': length \{actual} not compatible with record size \{expected_multiple}",
+      )
+    InvalidSampleRange(index~, start~, end~, sample_count~) =>
+      logger.write_string(
+        "Invalid sample range at header \{index}: [\{start}, \{end}) exceeds \{sample_count} samples",
       )
     MissingSentinel(table~) =>
       logger.write_string("Missing terminal sentinel record in '\{table}'")

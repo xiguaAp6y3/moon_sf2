@@ -124,3 +124,24 @@ test "ByteReader helpers, payload_bytes, and LIST error paths" {
     _ => fail("expected UnexpectedEof on read_bytes")
   }
 }
+
+///|
+test "reject RIFF children that cross their parent boundary" {
+  // The child payload is present in the backing buffer, but its declared LIST
+  // size ends before the child does. A parser must not read into the next
+  // sibling or beyond the parent declaration.
+  let malformed = @buffer.Buffer()
+  malformed.write_string_utf8("RIFF")
+  malformed.write_uint_le(20U)
+  malformed.write_string_utf8("TEST")
+  malformed.write_string_utf8("LIST")
+  malformed.write_uint_le(12U) // form type + child header, no child payload
+  malformed.write_string_utf8("INFO")
+  malformed.write_string_utf8("JUNK")
+  malformed.write_uint_le(4U)
+  try @riff.parse_riff(malformed.to_bytes()) catch {
+    err => inspect(err.to_string().contains("InvalidChunkSize"), content="true")
+  } noraise {
+    _ => fail("expected parent-boundary InvalidChunkSize")
+  }
+}

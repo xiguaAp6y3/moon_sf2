@@ -161,6 +161,69 @@ test "parse_sf2 reports missing INFO or sdta chunks" {
 }
 
 ///|
+test "parse_sf2 rejects a mismatched sm24 companion chunk" {
+  // A two-sample smpl chunk must have exactly two sm24 bytes.
+  let root = riff_list("RIFF", "sfbk", [
+    minimal_info_list(),
+    riff_list("LIST", "sdta", [
+      riff_chunk("smpl", b"\x00\x00\x00\x00"),
+      riff_chunk("sm24", b"\x00"),
+    ]),
+    riff_list("LIST", "pdta", [
+      riff_chunk("phdr", zero_bytes(38)),
+      riff_chunk("pbag", zero_bytes(4)),
+      riff_chunk("pmod", zero_bytes(10)),
+      riff_chunk("pgen", zero_bytes(4)),
+      riff_chunk("inst", zero_bytes(22)),
+      riff_chunk("ibag", zero_bytes(4)),
+      riff_chunk("imod", zero_bytes(10)),
+      riff_chunk("igen", zero_bytes(4)),
+      riff_chunk("shdr", zero_bytes(46)),
+    ]),
+  ])
+  try @sf2.parse_sf2(root) catch {
+    err => inspect(err.to_string().contains("'sm24'"), content="true")
+  } noraise {
+    _ => fail("expected InvalidChunkLength for sm24")
+  }
+}
+
+///|
+test "parse_sf2 rejects sample headers outside sdta" {
+  let sb = @sf2.Sf2Builder::new(bank_name="BadSampleRange")
+  let sample = sb.add_sample("S", [0, 1000, -1000, 0], 44100, 60)
+  let inst = sb.add_instrument("I", [
+    {
+      generators: [
+        @sf2.gen_range(@sf2.GEN_KEY_RANGE, 0, 127),
+        @sf2.gen_val(@sf2.GEN_SAMPLE_ID, sample),
+      ],
+      modulators: [],
+    },
+  ])
+  sb.add_preset("P", 0, 0, [
+    { generators: [@sf2.gen_val(@sf2.GEN_INSTRUMENT, inst)], modulators: [], },
+  ])
+  let valid = sb.build()
+  let root = @riff.parse_riff(valid)
+  let pdta = root.find_list("pdta").unwrap()
+  let shdr = pdta.find_child("shdr").unwrap()
+  let bytes = valid.to_array()
+  let end_offset = shdr.data_offset + 24
+  let invalid_end = 1000
+  bytes[end_offset] = (invalid_end & 0xFF).to_byte()
+  bytes[end_offset + 1] = ((invalid_end >> 8) & 0xFF).to_byte()
+  bytes[end_offset + 2] = ((invalid_end >> 16) & 0xFF).to_byte()
+  bytes[end_offset + 3] = ((invalid_end >> 24) & 0xFF).to_byte()
+  try @sf2.parse_sf2(Bytes::from_array(bytes)) catch {
+    err =>
+      inspect(err.to_string().contains("Invalid sample range"), content="true")
+  } noraise {
+    _ => fail("expected InvalidSampleRange")
+  }
+}
+
+///|
 fn riff_chunk(id : String, payload : Bytes) -> Bytes {
   let buf = @buffer.Buffer()
   buf.write_string_utf8(id)
@@ -216,6 +279,19 @@ fn zero_bytes(n : Int32) -> Bytes {
 }
 
 ///|
+fn sentinel_record(name : String, total : Int32) -> Bytes {
+  let b = @buffer.Buffer(capacity=total)
+  for i in 0..<total {
+    if i < name.length() {
+      b.write_byte(name[i].to_int().to_byte())
+    } else {
+      b.write_byte(b'\x00')
+    }
+  }
+  b.to_bytes()
+}
+
+///|
 fn minimal_sdta_list() -> Bytes {
   riff_list("LIST", "sdta", [riff_chunk("smpl", b"\x00\x00\x00\x00")])
 }
@@ -231,15 +307,15 @@ fn make_sf2_with_pdta(pdta_children : Array[Bytes]) -> Bytes {
 
 ///|
 fn valid_pdta_map(
-  phdr~ : Bytes = zero_bytes(38),
+  phdr~ : Bytes = sentinel_record("EOP", 38),
   pbag~ : Bytes = zero_bytes(4),
   pmod~ : Bytes = zero_bytes(10),
   pgen~ : Bytes = zero_bytes(4),
-  inst~ : Bytes = zero_bytes(22),
+  inst~ : Bytes = sentinel_record("EOI", 22),
   ibag~ : Bytes = zero_bytes(4),
   imod~ : Bytes = zero_bytes(10),
   igen~ : Bytes = zero_bytes(4),
-  shdr~ : Bytes = zero_bytes(46),
+  shdr~ : Bytes = sentinel_record("EOS", 46),
 ) -> Array[Bytes] {
   [
     riff_chunk("phdr", phdr),
@@ -350,10 +426,35 @@ test "parse_sf2 error paths: MissingChunk, InvalidChunkLength, MissingSentinel, 
     _ => fail("expected MissingSentinel phdr")
   }
 
+  // A full-sized terminal record with the wrong name is not a valid sentinel.
+  try
+    @sf2.parse_sf2(make_sf2_with_pdta(valid_pdta_map(shdr=zero_bytes(46))))
+  catch {
+    err => inspect(err, content="Missing terminal sentinel record in 'shdr'")
+  } noraise {
+    _ => fail("expected named EOS sentinel")
+  }
+  try
+    @sf2.parse_sf2(make_sf2_with_pdta(valid_pdta_map(inst=zero_bytes(22))))
+  catch {
+    err => inspect(err, content="Missing terminal sentinel record in 'inst'")
+  } noraise {
+    _ => fail("expected named EOI sentinel")
+  }
+  try
+    @sf2.parse_sf2(make_sf2_with_pdta(valid_pdta_map(phdr=zero_bytes(38))))
+  catch {
+    err => inspect(err, content="Missing terminal sentinel record in 'phdr'")
+  } noraise {
+    _ => fail("expected named EOP sentinel")
+  }
+
   // OutOfRangeIndex: phdr[1].bag_ndx = 5 > pbag.length() (1)
   let bad_phdr = @buffer.Buffer()
   bad_phdr.write_bytesview(zero_bytes(38))
-  bad_phdr.write_bytesview(zero_bytes(24))
+  bad_phdr.write_bytesview(sentinel_record("EOP", 20))
+  bad_phdr.write_uint16_le(0U.to_uint16())
+  bad_phdr.write_uint16_le(0U.to_uint16())
   bad_phdr.write_uint16_le(5U.to_uint16()) // EOP bag_ndx = 5
   bad_phdr.write_bytesview(zero_bytes(12))
   try
@@ -367,7 +468,7 @@ test "parse_sf2 error paths: MissingChunk, InvalidChunkLength, MissingSentinel, 
   // OutOfRangeIndex: inst[1].bag_ndx = 3 > ibag.length() (1)
   let bad_inst = @buffer.Buffer()
   bad_inst.write_bytesview(zero_bytes(22))
-  bad_inst.write_bytesview(zero_bytes(20))
+  bad_inst.write_bytesview(sentinel_record("EOI", 20))
   bad_inst.write_uint16_le(3U.to_uint16()) // EOI bag_ndx = 3
   try
     @sf2.parse_sf2(make_sf2_with_pdta(valid_pdta_map(inst=bad_inst.to_bytes())))
@@ -380,7 +481,9 @@ test "parse_sf2 error paths: MissingChunk, InvalidChunkLength, MissingSentinel, 
   // OutOfRangeIndex: pbag[1].gen_ndx = 9 > pgen.length() (1)
   let two_phdr = @buffer.Buffer()
   two_phdr.write_bytesview(zero_bytes(38))
-  two_phdr.write_bytesview(zero_bytes(24))
+  two_phdr.write_bytesview(sentinel_record("EOP", 20))
+  two_phdr.write_uint16_le(0U.to_uint16())
+  two_phdr.write_uint16_le(0U.to_uint16())
   two_phdr.write_uint16_le(1U.to_uint16())
   two_phdr.write_bytesview(zero_bytes(12))
   let bad_pbag = @buffer.Buffer()
@@ -417,6 +520,75 @@ test "parse_sf2 error paths: MissingChunk, InvalidChunkLength, MissingSentinel, 
   } noraise {
     _ => fail("expected OutOfRangeIndex mod")
   }
+}
+
+///|
+test "SF2 global and local generators add and intersect per section 9.4" {
+  let sb = @sf2.Sf2Builder::new(bank_name="MergeRules")
+  let sample = sb.add_sample("S", [0, 1000, -1000, 0], 44100, 60)
+  let inst = sb.add_instrument(
+    "I",
+    [
+      {
+        generators: [
+          @sf2.gen_range(@sf2.GEN_KEY_RANGE, 40, 80),
+          @sf2.gen_range(@sf2.GEN_VEL_RANGE, 40, 90),
+          @sf2.gen_val(@sf2.GEN_INITIAL_FILTER_FC, 2000),
+          @sf2.gen_val(@sf2.GEN_ATTACK_VOL_ENV, -3000),
+          @sf2.gen_val(@sf2.GEN_SAMPLE_MODES, 3),
+          @sf2.gen_val(@sf2.GEN_SAMPLE_ID, sample),
+        ],
+        modulators: [],
+      },
+    ],
+    global_zone=Some({
+      generators: [
+        @sf2.gen_range(@sf2.GEN_KEY_RANGE, 10, 100),
+        @sf2.gen_range(@sf2.GEN_VEL_RANGE, 20, 100),
+        @sf2.gen_val(@sf2.GEN_INITIAL_FILTER_FC, 7000),
+        @sf2.gen_val(@sf2.GEN_ATTACK_VOL_ENV, -6000),
+        @sf2.gen_val(@sf2.GEN_SAMPLE_MODES, 1),
+      ],
+      modulators: [],
+    }),
+  )
+  sb.add_preset(
+    "P",
+    0,
+    0,
+    [
+      {
+        generators: [
+          @sf2.gen_range(@sf2.GEN_KEY_RANGE, 50, 60),
+          @sf2.gen_range(@sf2.GEN_VEL_RANGE, 30, 80),
+          @sf2.gen_val(@sf2.GEN_INITIAL_ATTENUATION, 20),
+          @sf2.gen_val(@sf2.GEN_INSTRUMENT, inst),
+        ],
+        modulators: [],
+      },
+    ],
+    global_zone=Some({
+      generators: [
+        @sf2.gen_range(@sf2.GEN_KEY_RANGE, 20, 70),
+        @sf2.gen_range(@sf2.GEN_VEL_RANGE, 10, 95),
+        @sf2.gen_val(@sf2.GEN_INITIAL_ATTENUATION, 10),
+      ],
+      modulators: [],
+    }),
+  )
+  let sf = @sf2.parse_sf2(sb.build())
+  let p = sf.find_preset(0, 0).unwrap()
+  let regions = sf.resolve_preset_regions(p)
+  inspect(regions.length(), content="1")
+  let region = regions[0]
+  inspect(region.key_low, content="50")
+  inspect(region.key_high, content="60")
+  inspect(region.vel_low, content="40")
+  inspect(region.vel_high, content="80")
+  inspect(region.initial_filter_fc, content="9000")
+  inspect(region.attack_vol_env, content="-9000")
+  inspect(region.initial_attenuation, content="30")
+  debug_inspect(region.sample_modes, content="LoopUntilRelease")
 }
 
 ///|

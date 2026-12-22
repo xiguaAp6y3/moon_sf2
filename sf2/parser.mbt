@@ -20,7 +20,49 @@ pub fn parse_sf2(data : Bytes) -> SoundFont raise Sf2Error {
     None => raise MissingChunk(name="LIST/pdta")
   }
   let (sample_headers, instruments, presets) = parse_pdta(data, pdta_chunk)
+  validate_sample_headers(sample_headers, samples.length())
   { info, samples, sample_headers, instruments, presets, }
+}
+
+///|
+fn validate_sample_headers(
+  headers : Array[SampleHeader],
+  sample_count : Int32,
+) -> Unit raise Sf2Error {
+  for index, header in headers {
+    if header.start < 0 ||
+      header.end < header.start ||
+      header.end > sample_count ||
+      header.start_loop < header.start ||
+      header.end_loop < header.start_loop ||
+      header.end_loop > header.end {
+      raise InvalidSampleRange(
+        index~,
+        start=header.start,
+        end=header.end,
+        sample_count~,
+      )
+    }
+    if header.sample_rate <= 0 {
+      raise InvalidSampleRange(
+        index~,
+        start=header.start,
+        end=header.end,
+        sample_count~,
+      )
+    }
+    match header.sample_type {
+      Mono | Unknown(_) => ()
+      Right | Left | Linked | RomMono | RomRight | RomLeft | RomLinked =>
+        if header.sample_link < 0 || header.sample_link >= headers.length() {
+          raise OutOfRangeIndex(
+            table="sampleLink",
+            index=header.sample_link,
+            limit=headers.length(),
+          )
+        }
+    }
+  }
 }
 
 ///|
@@ -126,7 +168,16 @@ fn parse_sdta(
   }
   let sample_count = smpl.data_size / 2
   let sm24_opt = match sdta_chunk.find_child("sm24") {
-    Some(c) => if c.data_size == sample_count { Some(c) } else { None }
+    Some(c) => {
+      if c.data_size != sample_count {
+        raise InvalidChunkLength(
+          name="sm24",
+          expected_multiple=1,
+          actual=c.data_size,
+        )
+      }
+      Some(c)
+    }
     None => None
   }
   let samples = FixedArray::make(sample_count, 0.0)
@@ -249,7 +300,11 @@ fn parse_shdr(
     let pitch_correction = r.read_i8() catch { err => raise Riff(err~) }
     let sample_link = r.read_u16_le() catch { err => raise Riff(err~) }
     let sample_type_raw = r.read_u16_le() catch { err => raise Riff(err~) }
-    if i < count - 1 {
+    if i == count - 1 {
+      if name != "EOS" {
+        raise MissingSentinel(table="shdr")
+      }
+    } else {
       out.push({
         name,
         start: start.reinterpret_as_int(),
@@ -293,6 +348,9 @@ fn parse_phdr(
       morphology: morphology.reinterpret_as_int(),
     })
   }
+  if out.is_empty() || out[out.length() - 1].name != "EOP" {
+    raise MissingSentinel(table="phdr")
+  }
   out
 }
 
@@ -308,6 +366,9 @@ fn parse_inst(
     let name = r.read_ascii_z(20) catch { err => raise Riff(err~) }
     let bag_ndx = r.read_u16_le() catch { err => raise Riff(err~) }
     out.push({ name, bag_ndx, })
+  }
+  if out.is_empty() || out[out.length() - 1].name != "EOI" {
+    raise MissingSentinel(table="inst")
   }
   out
 }
@@ -395,6 +456,49 @@ fn slice_zone(
 }
 
 ///|
+fn validate_terminal_tables(
+  terminal_bag_index : Int32,
+  bags : Array[RawBag],
+  gens : Array[RawGenerator],
+  mods : Array[Modulator],
+  bag_table : String,
+  gen_table : String,
+  mod_table : String,
+) -> Unit raise Sf2Error {
+  if terminal_bag_index < 0 || terminal_bag_index >= bags.length() {
+    raise OutOfRangeIndex(
+      table=bag_table,
+      index=terminal_bag_index,
+      limit=bags.length(),
+    )
+  }
+  if terminal_bag_index != bags.length() - 1 {
+    raise MissingSentinel(table=bag_table)
+  }
+  let terminal_bag = bags[terminal_bag_index]
+  if terminal_bag.gen_ndx < 0 || terminal_bag.gen_ndx > gens.length() {
+    raise OutOfRangeIndex(
+      table=gen_table,
+      index=terminal_bag.gen_ndx,
+      limit=gens.length(),
+    )
+  }
+  if terminal_bag.mod_ndx < 0 || terminal_bag.mod_ndx > mods.length() {
+    raise OutOfRangeIndex(
+      table=mod_table,
+      index=terminal_bag.mod_ndx,
+      limit=mods.length(),
+    )
+  }
+  if terminal_bag.gen_ndx != gens.length() - 1 {
+    raise MissingSentinel(table=gen_table)
+  }
+  if terminal_bag.mod_ndx != mods.length() - 1 {
+    raise MissingSentinel(table=mod_table)
+  }
+}
+
+///|
 fn zone_has_gen(zone : Zone, target_oper : Int32) -> Bool {
   for g in zone.generators {
     if g.oper == target_oper {
@@ -414,6 +518,15 @@ fn build_instruments(
   if insts.length() < 1 {
     raise MissingSentinel(table="inst")
   }
+  validate_terminal_tables(
+    insts[insts.length() - 1].bag_ndx,
+    ibag,
+    igen,
+    imod,
+    "ibag",
+    "gen",
+    "mod",
+  )
   let out : Array[Instrument] = []
   let n = insts.length() - 1
   for i in 0..<n {
@@ -448,6 +561,15 @@ fn build_presets(
   if phdr.length() < 1 {
     raise MissingSentinel(table="phdr")
   }
+  validate_terminal_tables(
+    phdr[phdr.length() - 1].bag_ndx,
+    pbag,
+    pgen,
+    pmod,
+    "pbag",
+    "gen",
+    "mod",
+  )
   let out : Array[Preset] = []
   let n = phdr.length() - 1
   for i in 0..<n {
@@ -527,19 +649,49 @@ fn default_gen_table() -> FixedArray[Int32] {
 }
 
 ///|
-fn apply_override_zone(
+fn intersect_range(
+  range : Ref[(Int32, Int32)],
+  low : Int32,
+  high : Int32,
+) -> Unit {
+  range.val = (max_int(range.val.0, low), min_int(range.val.1, high))
+}
+
+///|
+fn apply_instrument_zone(
   table : FixedArray[Int32],
+  present : FixedArray[Bool],
   key_range : Ref[(Int32, Int32)],
   vel_range : Ref[(Int32, Int32)],
   zone : Zone,
+  global : Bool,
 ) -> Unit {
   for g in zone.generators {
     if g.oper == GEN_KEY_RANGE {
-      key_range.val = (g.range_low(), g.range_high())
+      intersect_range(key_range, g.range_low(), g.range_high())
     } else if g.oper == GEN_VEL_RANGE {
-      vel_range.val = (g.range_low(), g.range_high())
-    } else if g.oper >= 0 && g.oper < table.length() {
+      intersect_range(vel_range, g.range_low(), g.range_high())
+    } else if g.oper == GEN_SAMPLE_ID {
+      // sampleID is meaningful only in a local instrument zone.
+      if !global {
+        table[g.oper] = g.signed()
+        present[g.oper] = true
+      }
+    } else if g.oper == GEN_SAMPLE_MODES ||
+      g.oper == GEN_EXCLUSIVE_CLASS ||
+      g.oper == GEN_OVERRIDING_ROOT_KEY ||
+      g.oper == GEN_KEYNUM ||
+      g.oper == GEN_VELOCITY {
+      // These generators are local overrides rather than additive values.
       table[g.oper] = g.signed()
+      present[g.oper] = true
+    } else if g.oper >= 0 && g.oper < table.length() {
+      if global || !present[g.oper] {
+        table[g.oper] = g.signed()
+      } else {
+        table[g.oper] = table[g.oper] + g.signed()
+      }
+      present[g.oper] = true
     }
   }
 }
@@ -557,24 +709,36 @@ fn collect_preset_deltas(
     Some(gz) =>
       for g in gz.generators {
         if g.oper == GEN_KEY_RANGE {
-          p_key = (g.range_low(), g.range_high())
+          p_key = (
+            max_int(p_key.0, g.range_low()),
+            min_int(p_key.1, g.range_high()),
+          )
         } else if g.oper == GEN_VEL_RANGE {
-          p_vel = (g.range_low(), g.range_high())
+          p_vel = (
+            max_int(p_vel.0, g.range_low()),
+            min_int(p_vel.1, g.range_high()),
+          )
         } else if g.oper >= 0 && g.oper < deltas.length() {
-          deltas[g.oper] = g.signed()
+          deltas[g.oper] = deltas[g.oper] + g.signed()
         }
       }
     None => ()
   }
   for g in local_zone.generators {
     if g.oper == GEN_KEY_RANGE {
-      p_key = (g.range_low(), g.range_high())
+      p_key = (
+        max_int(p_key.0, g.range_low()),
+        min_int(p_key.1, g.range_high()),
+      )
     } else if g.oper == GEN_VEL_RANGE {
-      p_vel = (g.range_low(), g.range_high())
+      p_vel = (
+        max_int(p_vel.0, g.range_low()),
+        min_int(p_vel.1, g.range_high()),
+      )
     } else if g.oper == GEN_INSTRUMENT {
       inst_id = Some(g.amount & 0xFFFF)
     } else if g.oper >= 0 && g.oper < deltas.length() {
-      deltas[g.oper] = g.signed()
+      deltas[g.oper] = deltas[g.oper] + g.signed()
     }
   }
   (deltas, p_key, p_vel, inst_id)
@@ -609,7 +773,8 @@ fn append_or_override_mods(
       let existing = dst[i]
       if existing.src_oper == m.src_oper &&
         existing.dest_oper == m.dest_oper &&
-        existing.amt_src_oper == m.amt_src_oper {
+        existing.amt_src_oper == m.amt_src_oper &&
+        existing.trans_oper == m.trans_oper {
         dst[i] = m
         replaced = true
         break
@@ -643,13 +808,15 @@ pub fn SoundFont::resolve_preset_regions(
         let inst = self.instruments[inst_idx]
         for i_zone in inst.zones {
           let table = default_gen_table()
+          let present = FixedArray::make(table.length(), false)
           let i_key = Ref((0, 127))
           let i_vel = Ref((0, 127))
           match inst.global_zone {
-            Some(igz) => apply_override_zone(table, i_key, i_vel, igz)
+            Some(igz) =>
+              apply_instrument_zone(table, present, i_key, i_vel, igz, true)
             None => ()
           }
-          apply_override_zone(table, i_key, i_vel, i_zone)
+          apply_instrument_zone(table, present, i_key, i_vel, i_zone, false)
           let key_low = max_int(p_key.0, i_key.val.0)
           let key_high = min_int(p_key.1, i_key.val.1)
           let vel_low = max_int(p_vel.0, i_vel.val.0)

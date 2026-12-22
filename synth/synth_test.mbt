@@ -375,6 +375,27 @@ test "RPN pitch bend sensitivity, AllSoundOff (CC#120), AllNotesOff (CC#123), an
 }
 
 ///|
+test "reset-all-controllers releases sustain-held voices and normalizes settings" {
+  let sf = build_sine_sf2()
+  let invalid : @synth.SynthSettings = {
+    sample_rate: 0,
+    block_size: 0,
+    maximum_polyphony: 0,
+    enable_reverb_and_chorus: false,
+    master_volume: 0.5,
+    interpolation: Linear,
+  }
+  let syn = @synth.Synthesizer::new(sf, settings=invalid)
+  inspect(syn.sample_rate(), content="8000")
+  syn.note_on(0, 69, 100)
+  syn.process_midi_message(0, 0xB0, 64, 127)
+  syn.note_off(0, 69)
+  debug_inspect(syn.voices[0].state, content="HoldRequested")
+  syn.process_midi_message(0, 0xB0, 121, 0)
+  debug_inspect(syn.voices[0].state, content="Released")
+}
+
+///|
 test "Reverb and Chorus wet energy tail check" {
   let sf = build_sine_sf2()
   let settings_wet : @synth.SynthSettings = {

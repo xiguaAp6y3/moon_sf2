@@ -7,6 +7,7 @@ pub(all) suberror MidiError {
   UnsupportedDivision(raw~ : Int32)
   InvalidRunningStatus(offset~ : Int32)
   InvalidVlq(offset~ : Int32)
+  TrackOutOfBounds(offset~ : Int32, needed~ : Int32, available~ : Int32)
 }
 
 ///|
@@ -24,6 +25,10 @@ pub impl Show for MidiError with fn output(self, logger) {
     InvalidVlq(offset~) =>
       logger.write_string(
         "Invalid variable-length quantity at offset \{offset}",
+      )
+    TrackOutOfBounds(offset~, needed~, available~) =>
+      logger.write_string(
+        "MIDI track exceeds declared length at \{offset}: needed \{needed} bytes, available \{available}",
       )
   }
 }
@@ -51,6 +56,7 @@ pub(all) enum MidiMessageKind {
   EndOfTrack
   Meta(meta_type~ : Int32)
   SysEx
+  SystemCommon(status~ : Int32)
 }
 
 ///|
@@ -151,10 +157,37 @@ pub fn MidiFile::sequence_duration(self : MidiFile, index : Int32) -> Double {
 }
 
 ///|
-fn read_vlq(r : @riff.ByteReader) -> Int32 raise MidiError {
+fn ensure_track_bytes(
+  r : @riff.ByteReader,
+  end_pos : Int32,
+  needed : Int32,
+) -> Unit raise MidiError {
+  let available = end_pos - r.position()
+  if needed < 0 || needed > available {
+    raise TrackOutOfBounds(
+      offset=r.position(),
+      needed~,
+      available=if available < 0 { 0 } else { available },
+    )
+  }
+}
+
+///|
+fn read_track_u8(
+  r : @riff.ByteReader,
+  end_pos : Int32,
+) -> Int32 raise MidiError {
+  ensure_track_bytes(r, end_pos, 1)
+  r.read_u8() catch {
+    err => raise Riff(err~)
+  }
+}
+
+///|
+fn read_vlq(r : @riff.ByteReader, end_pos : Int32) -> Int32 raise MidiError {
   let mut val = 0
   for i in 0..<4 {
-    let b = r.read_u8() catch { err => raise Riff(err~) }
+    let b = read_track_u8(r, end_pos)
     val = (val << 7) | (b & 0x7F)
     if (b & 0x80) == 0 {
       return val
@@ -178,9 +211,9 @@ fn parse_track(
   let mut tick = 0
   let mut running_status = -1
   while r.position() < end_pos {
-    let delta = read_vlq(r)
+    let delta = read_vlq(r, end_pos)
     tick += delta
-    let first = r.read_u8() catch { err => raise Riff(err~) }
+    let first = read_track_u8(r, end_pos)
     let status = if (first & 0x80) != 0 {
       if first < 0xF0 {
         running_status = first
@@ -197,15 +230,17 @@ fn parse_track(
       running_status
     }
     if status == 0xFF {
-      let meta_type = r.read_u8() catch { err => raise Riff(err~) }
-      let len = read_vlq(r)
+      running_status = -1
+      let meta_type = read_track_u8(r, end_pos)
+      let len = read_vlq(r, end_pos)
       if meta_type == 0x51 && len == 3 {
-        let b0 = r.read_u8() catch { err => raise Riff(err~) }
-        let b1 = r.read_u8() catch { err => raise Riff(err~) }
-        let b2 = r.read_u8() catch { err => raise Riff(err~) }
+        let b0 = read_track_u8(r, end_pos)
+        let b1 = read_track_u8(r, end_pos)
+        let b2 = read_track_u8(r, end_pos)
         let us = (b0 << 16) | (b1 << 8) | b2
         out.push({ tick, kind: Tempo(microseconds_per_quarter=us), })
       } else {
+        ensure_track_bytes(r, end_pos, len)
         r.skip(len) catch {
           err => raise Riff(err~)
         }
@@ -217,21 +252,32 @@ fn parse_track(
         }
       }
     } else if status == 0xF0 || status == 0xF7 {
-      let len = read_vlq(r)
+      running_status = -1
+      let len = read_vlq(r, end_pos)
+      ensure_track_bytes(r, end_pos, len)
       r.skip(len) catch {
         err => raise Riff(err~)
       }
       out.push({ tick, kind: SysEx, })
+    } else if status >= 0xF0 {
+      running_status = -1
+      let data_len = match status {
+        0xF1 | 0xF3 => 1
+        0xF2 => 2
+        _ => 0
+      }
+      for _ in 0..<data_len {
+        ignore(read_track_u8(r, end_pos))
+      }
+      out.push({ tick, kind: SystemCommon(status~), })
     } else {
       let cmd = status & 0xF0
       let ch = status & 0x0F
-      let d1 = r.read_u8() catch { err => raise Riff(err~) }
+      let d1 = read_track_u8(r, end_pos)
       let d2 = if cmd == 0xC0 || cmd == 0xD0 {
         0
       } else {
-        r.read_u8() catch {
-          err => raise Riff(err~)
-        }
+        read_track_u8(r, end_pos)
       }
       out.push({
         tick,
@@ -273,7 +319,7 @@ fn compute_duration_seconds(
 fn event_sort_priority(kind : MidiMessageKind) -> Int32 {
   match kind {
     Tempo(_) => 0
-    Meta(_) | SysEx => 1
+    Meta(_) | SysEx | SystemCommon(_) => 1
     ChannelEvent(command~, ..) => {
       let cmd = command & 0xF0
       if cmd == 0xB0 || cmd == 0xC0 || cmd == 0xD0 || cmd == 0xE0 {
@@ -320,14 +366,31 @@ pub fn parse_midi(data : Bytes) -> MidiFile raise MidiError {
   if magic != "MThd" {
     raise InvalidHeader(expected="MThd", actual=magic)
   }
-  let hdr_len = r.read_u32_be() catch { err => raise Riff(err~) }
+  let hdr_len_raw = r.read_u32_be() catch { err => raise Riff(err~) }
+  let hdr_len = hdr_len_raw.reinterpret_as_int()
   let format = r.read_u16_be() catch { err => raise Riff(err~) }
   let track_count = r.read_u16_be() catch { err => raise Riff(err~) }
   let division = r.read_u16_be() catch { err => raise Riff(err~) }
+  if hdr_len < 6 {
+    raise InvalidHeader(expected="MThd length >= 6", actual=hdr_len.to_string())
+  }
+  if format > 2 {
+    raise InvalidHeader(
+      expected="SMF format 0, 1, or 2",
+      actual=format.to_string(),
+    )
+  }
+  if (format == 0 && track_count != 1) ||
+    ((format == 1 || format == 2) && track_count < 1) {
+    raise InvalidHeader(
+      expected="valid track count for SMF format",
+      actual=track_count.to_string(),
+    )
+  }
   if (division & 0x8000) != 0 || division <= 0 {
     raise UnsupportedDivision(raw=division)
   }
-  let extra = hdr_len.reinterpret_as_int() - 6
+  let extra = hdr_len - 6
   if extra > 0 {
     r.skip(extra) catch {
       err => raise Riff(err~)
@@ -339,8 +402,18 @@ pub fn parse_midi(data : Bytes) -> MidiFile raise MidiError {
     if trk_magic != "MTrk" {
       raise InvalidHeader(expected="MTrk", actual=trk_magic)
     }
-    let trk_len = (r.read_u32_be() catch { err => raise Riff(err~) }).reinterpret_as_int()
+    let trk_len_raw = r.read_u32_be() catch { err => raise Riff(err~) }
+    let trk_len = trk_len_raw.reinterpret_as_int()
     let trk_start = r.position()
+    if trk_len < 0 || trk_len > data.length() - trk_start {
+      raise Riff(
+        err=@riff.RiffError::InvalidChunkSize(
+          id="MTrk",
+          size=trk_len,
+          remaining=data.length() - trk_start,
+        ),
+      )
+    }
     let trk_events = parse_track(data, trk_start, trk_len)
     let trk_duration = compute_duration_seconds(trk_events, division)
     tracks.push({ events: trk_events, duration_seconds: trk_duration, })

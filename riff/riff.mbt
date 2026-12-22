@@ -19,20 +19,39 @@ pub extend RiffChunk with @debug.Debug::{to_repr}
 /// Parse a complete RIFF container starting at offset 0.
 pub fn parse_riff(data : Bytes) -> RiffChunk raise RiffError {
   let reader = ByteReader::new(data)
-  let chunk = parse_chunk(reader)
+  let chunk = parse_chunk(reader, data.length())
   if chunk.id != "RIFF" {
     raise InvalidMagic(expected="RIFF", actual=chunk.id, offset=0)
+  }
+  if reader.position() != data.length() {
+    raise InvalidChunkSize(
+      id="RIFF",
+      size=data.length() - reader.position(),
+      remaining=data.length() - reader.position(),
+    )
   }
   chunk
 }
 
 ///|
-fn parse_chunk(reader : ByteReader) -> RiffChunk raise RiffError {
+fn parse_chunk(
+  reader : ByteReader,
+  parent_end : Int32,
+) -> RiffChunk raise RiffError {
+  let header_remaining = parent_end - reader.position()
+  if header_remaining < 8 {
+    raise InvalidChunkSize(
+      id="<header>",
+      size=8,
+      remaining=if header_remaining < 0 { 0 } else { header_remaining },
+    )
+  }
   let id = reader.read_fourcc()
   let raw_size = reader.read_u32_le()
   let size_int = raw_size.reinterpret_as_int()
-  if size_int < 0 || size_int > reader.remaining() {
-    raise InvalidChunkSize(id~, size=size_int, remaining=reader.remaining())
+  let available = parent_end - reader.position()
+  if size_int < 0 || size_int > available {
+    raise InvalidChunkSize(id~, size=size_int, remaining=available)
   }
   let payload_start = reader.position()
   if id == "RIFF" || id == "LIST" {
@@ -43,13 +62,21 @@ fn parse_chunk(reader : ByteReader) -> RiffChunk raise RiffError {
     let children : Array[RiffChunk] = []
     let end_pos = payload_start + size_int
     while reader.position() < end_pos {
-      let child = parse_chunk(reader)
+      let child = parse_chunk(reader, end_pos)
       children.push(child)
     }
-    reader.seek(end_pos)
+    if reader.position() != end_pos {
+      raise InvalidChunkSize(
+        id~,
+        size=size_int,
+        remaining=end_pos - reader.position(),
+      )
+    }
     // RIFF chunks are word-aligned (padded by 1 byte when size is odd).
-    if size_int % 2 == 1 && reader.remaining() > 0 {
-      reader.skip(1)
+    if size_int % 2 == 1 {
+      if reader.position() < parent_end {
+        reader.skip(1)
+      }
     }
     {
       id,
@@ -60,8 +87,10 @@ fn parse_chunk(reader : ByteReader) -> RiffChunk raise RiffError {
     }
   } else {
     reader.skip(size_int)
-    if size_int % 2 == 1 && reader.remaining() > 0 {
-      reader.skip(1)
+    if size_int % 2 == 1 {
+      if reader.position() < parent_end {
+        reader.skip(1)
+      }
     }
     {
       id,

@@ -268,6 +268,22 @@ test "parse_midi error paths" {
   } noraise {
     _ => fail("expected InvalidVlq")
   }
+
+  // A channel event may not consume bytes beyond its declared MTrk payload,
+  // even when those bytes happen to exist in the backing buffer.
+  try
+    @midi.parse_midi(
+      b"MThd\x00\x00\x00\x06\x00\x00\x00\x01\x01\xe0MTrk\x00\x00\x00\x02\x00\x90\x3c\x64\x00\xff\x2f\x00",
+    )
+  catch {
+    err =>
+      inspect(
+        err.to_string().contains("exceeds declared length"),
+        content="true",
+      )
+  } noraise {
+    _ => fail("expected track boundary error")
+  }
 }
 
 ///|
