@@ -46,4 +46,4 @@ jobs:
       - name: lint
         run: |
           moon fmt --check
-          moon info && git diff --exit-code
+          moon info && git diff --exit-code -I '^// Generated (using|file)'
