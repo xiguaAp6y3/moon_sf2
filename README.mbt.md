@@ -1,5 +1,9 @@
 # moon_sf2
 
+[![CI](https://github.com/xiguaAp6y3/moon_sf2/actions/workflows/check.yml/badge.svg?branch=main)](https://github.com/xiguaAp6y3/moon_sf2/actions/workflows/check.yml)
+[![mooncakes.io version](https://img.shields.io/badge/mooncakes.io-0.1.3-blue)](https://mooncakes.io/docs/xiguaAp6y3/moon_sf2)
+[Changelog](https://github.com/xiguaAp6y3/moon_sf2/blob/main/CHANGELOG.md)
+
 Pure MoonBit **SoundFont2 (SF2)** wavetable bank parser and **General MIDI** polyphonic software synthesizer with zero C FFI dependencies. Designed for `wasm`, `wasm-gc`, `js`, and `native` targets.
 
 ## Project Goal
