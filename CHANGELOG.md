@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.4 (2026-12-30)
+
+- Update the documented toolchain requirement to MoonBit 1.0.0-rc3.
+- Report coverage and check that both README files match in CI.
+- Document the three-track MeltySynth comparison separately from earlier public fixture measurements.
+- No changes to the public API or synthesis behavior.
+
 ## 0.1.3 (2026-12-29)
 
 - Reject RIFF chunks that exceed their parent container and MIDI tracks with invalid lengths.
