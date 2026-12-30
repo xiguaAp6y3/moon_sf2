@@ -43,6 +43,12 @@ jobs:
       - name: moon run demo
         run: |
           moon run cmd/main
+      - name: README consistency and coverage
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          cmp README.md README.mbt.md
+          moon coverage clean
+          moon coverage analyze -- -f summary
       - name: lint
         run: |
           moon fmt --check
